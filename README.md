@@ -2,7 +2,8 @@
 
 An attempt to train an AI to beat simple maps in Trackmania Nations Forever.
 The full roadmap is in [tmnf-rl-plan.md](tmnf-rl-plan.md). This repository
-currently covers **Phase 0 (infrastructure)**.
+currently covers **Phase 0 (infrastructure)** and **Phase 1 (evolution
+strategies on a toy map)**.
 
 ## How it talks to the game
 
@@ -19,6 +20,8 @@ rewinding to a savestate taken at race time 0, so runs replay exactly.
 
 ```
 tmnf_rl/env/     bridge client, Gymnasium env, center line, observation, baseline controller
+tmnf_rl/es/      MLP policy, OpenAI-ES, sep-CMA-ES, worker pool, training loop (Phase 1)
+tmnf_rl/eval/    episode rollout, input-script export
 tmnf_rl/tools/   command-line tools (below)
 plugin/          TMInterface plugin
 configs/         environment configs (YAML, fields of EnvConfig)
@@ -33,6 +36,7 @@ Requirements: Windows, TMNF with TMInterface 2.x via TMLoader, Python 3.10+.
 ```powershell
 python -m pip install -e ".[dev]"      # numpy, gymnasium, psutil, pyyaml, pytest
 python -m pytest                        # offline tests, no game needed
+python -m pytest -m slow                # ES learning to drive the fake track (about 30 s)
 python -m tmnf_rl.tools.install_plugin  # copies the plugin to Documents\TMInterface\Plugins
 ```
 
@@ -53,13 +57,14 @@ Run everything from the repository root.
    conventions, rewinding and replay determinism. If a convention check
    fails, it names the constant to flip in `tmnf_rl/env/geometry.py`.
 
-2. **Build the toy map** in the editor (a straight plus one 90° turn) and save
-   it as `My Challenges/Toy90`.
+2. **Build the toy map** in the editor (a straight plus one 90° turn). It is
+   saved as `My Challenges/90 degree test track`, the name `configs/toy90.yaml`
+   expects.
 
 3. **Make its center line**, either by driving one lap yourself:
 
    ```powershell
-   python -m tmnf_rl.tools.record_centerline --out maps/toy90.npy --map "My Challenges/Toy90.Challenge.Gbx"
+   python -m tmnf_rl.tools.record_centerline --out maps/toy90.npy --map "Challenges/My Challenges/90 degree test track.Challenge.Gbx"
    ```
 
    (restarting the race clears the recording; add `--smooth 5` if the line
@@ -107,6 +112,81 @@ Run everything from the repository root.
 
    Extra instances need `autologin` in the config (or `set autologin <profile>`
    in their consoles) to get past the profile screen unattended.
+
+## Phase 1: evolution strategies
+
+Step-by-step tutorial for the toy map, from a fresh game start to a finished
+policy: [how-to-run-phase-1.md](how-to-run-phase-1.md).
+
+Finish the Phase 0 checklist on the toy map first: its center line
+(`maps/toy90.npy`), the determinism check and the benchmark, which tells you
+how fast a generation will be.
+
+The policy is a small MLP (45 → 64 → 64 → 9, 7689 weights, tanh) in numpy.
+It takes the argmax of its outputs, so a policy plays the same way every time,
+and since the game is deterministic too, one episode per candidate gives an
+exact score. The score is the episode return.
+
+1. **Train with OpenAI-ES** (mirrored Gaussian perturbations, centered ranks,
+   Adam; population 48):
+
+   ```powershell
+   python -m tmnf_rl.tools.train_es --config configs/es_toy90.yaml
+   python -m tmnf_rl.tools.train_es --config configs/es_toy90.yaml --ports 8478 8479 8480 8481
+   ```
+
+   With several ports each game instance gets a worker process, and before the
+   first generation the trainer checks that all instances play the same policy
+   identically. Every generation prints one line, e.g. this one from the fake
+   track used by the tests:
+
+   ```
+   gen 15/40 | return max 55.16 mean 36.09 | finished 16/32 | center 55.07 (finished in 8.56 s) | best lap 8.41 s | 2.5 s, 1890 steps/s, eta 0m37s
+   ```
+
+   `center` is the unperturbed policy, the one ES actually converges to;
+   "finished" counts the population members that finished.
+
+2. **Stop and resume at will.** The state is saved after every generation:
+
+   ```powershell
+   python -m tmnf_rl.tools.train_es --resume runs/es_toy90-20261030-101500
+   python -m tmnf_rl.tools.train_es --resume runs/es_toy90-20261030-101500 --generations 800   # extend
+   ```
+
+   A resumed run continues exactly where it stopped: the same candidates and
+   the same scores as an uninterrupted run.
+
+3. **Watch and evaluate a policy.** Watch replays for reward hacking:
+
+   ```powershell
+   python -m tmnf_rl.tools.evaluate runs/<run>/best.npz --speed 1
+   python -m tmnf_rl.tools.evaluate runs/<run>/center.npz --perturbed 20
+   ```
+
+   The clean run should be identical to the episode recorded in training.
+   `--perturbed N` opens N runs with up to 20 random actions before the
+   policy takes over. Training always starts from the same state, so this is
+   the real test of "reliably finishes" (the Phase 1 exit criterion).
+   `--export-inputs run.txt` writes the run as a TMInterface input script.
+
+4. **Compare with CMA-ES:**
+
+   ```powershell
+   python -m tmnf_rl.tools.train_es --config configs/cmaes_toy90.yaml --ports 8478 8479 8480 8481
+   ```
+
+   This is *separable* CMA-ES (diagonal covariance). Full CMA-ES would need
+   a 7689 × 7689 covariance matrix and its eigendecomposition every
+   generation, which is too slow at this size.
+
+Each run directory under `runs/` holds `log.csv` (one row per generation:
+returns, finishes, lap times, env steps, wall time, optimizer statistics),
+`best.npz` (the best episode so far, with its actions), `center.npz` (the
+latest unperturbed policy) plus a copy every 25 generations, the configs as
+used, and `state.pkl` for resuming. To train on another map, pass
+`--env configs/a01.yaml`. ES settings are the fields of
+[tmnf_rl/es/config.py](tmnf_rl/es/config.py).
 
 ## Using the environment
 

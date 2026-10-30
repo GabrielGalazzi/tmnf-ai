@@ -10,20 +10,10 @@ import argparse
 
 import numpy as np
 
-from tmnf_rl.env import ACTION_NAMES, EnvConfig, TMNFEnv, action_index
+from tmnf_rl.env import ACTION_NAMES, EnvConfig, TMNFEnv
+from tmnf_rl.eval.rollout import random_actions
 
 from . import setup_logging
-
-
-def random_actions(n: int, seed: int) -> list[int]:
-    """Sticky random actions, biased toward accelerating so the car goes somewhere."""
-    rng = np.random.default_rng(seed)
-    actions: list[int] = []
-    while len(actions) < n:
-        steer = rng.choice(["left", "straight", "right"])
-        throttle = rng.choice(["accelerate", "coast", "brake"], p=[0.75, 0.15, 0.10])
-        actions += [action_index(steer, throttle)] * int(rng.integers(1, 8))
-    return actions[:n]
 
 
 def rollout(env: TMNFEnv, actions: list[int]) -> np.ndarray:

@@ -1,0 +1,18 @@
+# Phase 1 comparison: separable CMA-ES on the toy map, same network and budget as es_toy90.yaml.
+# Every key is a field of tmnf_rl.es.config.ESConfig; omitted keys use its defaults.
+#   python -m tmnf_rl.tools.train_es --config configs/cmaes_toy90.yaml --ports 8478 8479 8480 8481
+
+env: configs/toy90.yaml
+algorithm: sep_cmaes
+
+generations: 500
+population: 48        # the best 24 set the new mean
+sigma: 0.02           # initial step size; CMA-ES adapts it (log column "sigma")
+seed: 0
+
+hidden: [64, 64]
+activation: tanh
+
+eval_center_every: 1
+checkpoint_every: 25
+stop_after_finishes: 0

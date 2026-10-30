@@ -1,0 +1,28 @@
+# Phase 1: OpenAI-ES on the toy map (a straight plus one 90 degree turn).
+# Every key is a field of tmnf_rl.es.config.ESConfig; omitted keys use its defaults.
+#   python -m tmnf_rl.tools.train_es --config configs/es_toy90.yaml --ports 8478 8479 8480 8481
+
+env: configs/toy90.yaml
+algorithm: openai_es
+
+generations: 500
+population: 48        # 24 mirrored pairs (+eps and -eps), one episode each
+sigma: 0.02           # perturbation std in parameter space
+learning_rate: 0.01   # Adam
+weight_decay: 0.005
+seed: 0
+
+hidden: [64, 64]      # 45 -> 64 -> 64 -> 9: 7689 parameters
+activation: tanh
+
+eval_center_every: 1  # also score the unperturbed policy every generation (one more episode)
+checkpoint_every: 25
+stop_after_finishes: 0  # e.g. 25: stop once the center policy has finished 25 generations in a row
+
+# One port per game instance (python -m tmnf_rl.tools.launch); --ports overrides it.
+# Default: the env config's port.
+# ports: [8478, 8479, 8480, 8481]
+
+# EnvConfig fields to change for training only, e.g. a higher speed-up once the benchmark says it holds:
+# env_overrides:
+#   game_speed: 20.0

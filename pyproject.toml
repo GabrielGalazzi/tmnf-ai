@@ -22,3 +22,5 @@ include = ["tmnf_rl*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-m 'not slow'"
+markers = ["slow: learning tests that take about a minute (run with -m slow)"]

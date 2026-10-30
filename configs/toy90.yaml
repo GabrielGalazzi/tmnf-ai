@@ -2,7 +2,9 @@
 # Every key is a field of tmnf_rl.env.config.EnvConfig; omitted keys use its defaults.
 
 centerline: maps/toy90.npy            # from tmnf_rl.tools.record_centerline
-map: "My Challenges/Toy90.Challenge.Gbx"  # relative to Documents/TrackMania/Tracks/Challenges
+# Argument of TMInterface's `map` command, relative to Documents/TrackMania/Tracks (TMI docs).
+# Confirm it with Tab autocomplete in the TMInterface console (see how-to-run-phase-1.md).
+map: "Challenges/My Challenges/90 degree test track.Challenge.Gbx"
 
 step_ms: 50          # 20 Hz control
 game_speed: 10.0
