@@ -1,0 +1,94 @@
+"""Observation vector (plan section 1), every entry scaled to roughly [-1, 1].
+
+| block          | dims        | content                                            |
+|----------------|-------------|----------------------------------------------------|
+| wheel_contact  | 4           | ground contact per wheel (FL, FR, BL, BR)          |
+| wheel_sliding  | 4           | sliding per wheel                                  |
+| track_angle    | 2           | sin/cos of the car heading relative to the track   |
+| velocity       | 3           | forward, left, up speed in the car frame           |
+| yaw_rate       | 1           | rotation about the vertical axis                   |
+| center_offset  | 1           | signed distance to the center line, + = left       |
+| lookahead      | 2 x K       | next center-line points as (forward, left) in car frame |
+| prev_action    | N_ACTIONS   | one-hot                                            |
+| progress       | 0 or 1      | fraction of the track done (Phase 1 only)          |
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from .actions import N_ACTIONS
+from .centerline import Centerline, Projection
+from .geometry import heading_2d, left_of, to_car_2d, world_to_local, xz
+from .state import CarState
+
+VELOCITY_SCALE = 100.0  # m/s (360 km/h)
+YAW_RATE_SCALE = np.pi  # rad/s
+OBS_CLIP = 5.0
+
+
+class ObservationBuilder:
+    def __init__(
+        self,
+        centerline: Centerline,
+        lookahead_m: tuple[float, ...],
+        max_center_distance_m: float,
+        include_progress: bool,
+    ):
+        self.centerline = centerline
+        self.lookahead_m = np.asarray(lookahead_m, dtype=np.float64)
+        self.lookahead_scale = float(self.lookahead_m.max())
+        self.center_scale = max_center_distance_m
+        self.include_progress = include_progress
+
+        sizes = {
+            "wheel_contact": 4,
+            "wheel_sliding": 4,
+            "track_angle": 2,
+            "velocity": 3,
+            "yaw_rate": 1,
+            "center_offset": 1,
+            "lookahead": 2 * len(self.lookahead_m),
+            "prev_action": N_ACTIONS,
+        }
+        if include_progress:
+            sizes["progress"] = 1
+        self.layout: dict[str, slice] = {}
+        start = 0
+        for name, n in sizes.items():
+            self.layout[name] = slice(start, start + n)
+            start += n
+        self.size = start
+
+    def build(self, state: CarState, proj: Projection, prev_action: int) -> np.ndarray:
+        obs = np.zeros(self.size, dtype=np.float32)
+        L = self.layout
+
+        obs[L["wheel_contact"]] = state.wheel_contact
+        obs[L["wheel_sliding"]] = state.wheel_sliding
+
+        heading = heading_2d(state.rotation)
+        obs[L["track_angle"]] = (heading @ left_of(proj.tangent), heading @ proj.tangent)
+
+        left, up, forward = world_to_local(state.rotation, state.linear_speed)
+        obs[L["velocity"]] = np.array([forward, left, up]) / VELOCITY_SCALE
+        obs[L["yaw_rate"]] = state.angular_speed[1] / YAW_RATE_SCALE
+        obs[L["center_offset"]] = proj.lateral / self.center_scale
+
+        ahead = self.centerline.point_at(proj.s + self.lookahead_m)
+        local = to_car_2d(xz(ahead), xz(state.position), heading)
+        obs[L["lookahead"]] = local.ravel() / self.lookahead_scale
+
+        obs[L["prev_action"].start + prev_action] = 1.0
+        if self.include_progress:
+            obs[L["progress"]] = proj.s / self.centerline.length
+
+        return np.clip(obs, -OBS_CLIP, OBS_CLIP)
+
+    def lookahead_points(self, obs: np.ndarray) -> np.ndarray:
+        """(K, 2) lookahead points in metres, (forward, left), from an observation."""
+        return obs[self.layout["lookahead"]].reshape(-1, 2) * self.lookahead_scale
+
+    def forward_speed(self, obs: np.ndarray) -> float:
+        """Forward speed in m/s from an observation."""
+        return float(obs[self.layout["velocity"]][0] * VELOCITY_SCALE)

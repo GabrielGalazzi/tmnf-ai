@@ -1,0 +1,21 @@
+{
+  "map_name": "A01-Race",
+  "map_uid": "BeySZdnfuSh4nHY5xztiXLmlrXe",
+  "source": "replay Example_replay.gbx",
+  "replay_player": "Law\u00acAxell. \u03bd\u03b9\u03b9\u00b2",
+  "recorded_finish_ms": 23770,
+  "checkpoint_times_ms": [
+    15650,
+    19630,
+    23770
+  ],
+  "medal_times_ms": {
+    "bronze": 38030,
+    "silver": 29190,
+    "gold": 25870,
+    "author": 24540
+  },
+  "spacing_m": 0.5000804511952724,
+  "length_m": 2210.3057274472094,
+  "n_points": 4421
+}

@@ -1,0 +1,251 @@
+"""Gymnasium environment for TMNF driven through the TMRL Bridge plugin."""
+
+from __future__ import annotations
+
+import functools
+import logging
+import time
+from pathlib import Path
+
+import gymnasium as gym
+import numpy as np
+from gymnasium import spaces
+
+from .actions import ACTIONS, N_ACTIONS, NO_OP
+from .centerline import Centerline, Projection
+from .client import TMIClient, TMIError
+from .config import EnvConfig
+from .geometry import rotation_check
+from .observation import OBS_CLIP, ObservationBuilder
+from .state import CarState
+
+log = logging.getLogger(__name__)
+
+
+class TMNFEnv(gym.Env):
+    """One game instance, one car, discrete actions, lockstep control.
+
+    Episodes start from a savestate captured at race time 0 (or one passed as
+    reset(options={"start_state": bytes})), so every episode replays exactly.
+    """
+
+    metadata = {"render_modes": []}
+
+    def __init__(self, config: EnvConfig | str | Path, client: TMIClient | None = None):
+        if not isinstance(config, EnvConfig):
+            config = EnvConfig.from_yaml(config)
+        self.cfg = config
+        self.centerline = Centerline.load(config.centerline)
+        self.obs_builder = ObservationBuilder(
+            self.centerline, config.lookahead_m, config.max_center_distance_m, config.include_progress
+        )
+        self.action_space = spaces.Discrete(N_ACTIONS)
+        self.observation_space = spaces.Box(-OBS_CLIP, OBS_CLIP, (self.obs_builder.size,), np.float32)
+
+        self.client = client or TMIClient(port=config.port)
+        self.start_state: bytes | None = None
+        self._rotation_checked = False
+
+        # Episode bookkeeping
+        self._start_race_time = 0
+        self._last_race_time = 0
+        self._s = 0.0
+        self._best_s = 0.0
+        self._best_s_time = 0
+        self._prev_action = NO_OP
+        self._steps = 0
+        self.timing_anomalies = 0  # control ticks whose race-time spacing != step_ms
+        # Wall-clock time of the last step (game simulation + round trip). Kept
+        # out of `info` so that info stays deterministic.
+        self.last_step_real_ms = 0.0
+
+    # ------------------------------------------------------------------ gym api
+
+    def reset(self, *, seed: int | None = None, options: dict | None = None):
+        super().reset(seed=seed)
+        options = options or {}
+        self._ensure_ready()
+
+        start = options.get("start_state") or self.start_state
+        state = self._rewind(start)
+        proj = self.centerline.project(state.position)
+
+        self._start_race_time = self._last_race_time = state.race_time
+        self._s = self._best_s = proj.s
+        self._best_s_time = state.race_time
+        self._prev_action = NO_OP
+        self._steps = 0
+
+        obs = self.obs_builder.build(state, proj, self._prev_action)
+        return obs, self._info(state, proj)
+
+    def step(self, action):
+        a = int(action)
+        cfg = self.cfg
+
+        t0 = time.perf_counter()
+        self.client.act(*ACTIONS[a])
+        state = self.client.wait_step()
+        real_dt = time.perf_counter() - t0
+
+        race_dt = state.race_time - self._last_race_time
+        if race_dt != cfg.step_ms:
+            self.timing_anomalies += 1
+            log.debug("control tick spacing %d ms (expected %d)", race_dt, cfg.step_ms)
+        self._last_race_time = state.race_time
+        self._steps += 1
+        if not self._rotation_checked:
+            self._check_rotation(state)
+
+        proj = self.centerline.project(state.position, hint_s=self._s)
+        progress = proj.s - self._s
+        self._s = proj.s
+        if proj.s > self._best_s + cfg.no_progress_min_m:
+            self._best_s, self._best_s_time = proj.s, state.race_time
+
+        reward = cfg.progress_reward_per_m * progress - cfg.time_penalty
+        elapsed = state.race_time - self._start_race_time
+        terminated, truncated, reason = False, False, None
+        if state.finished:
+            terminated, reason = True, "finished"
+            time_left_s = max(0.0, (cfg.max_episode_ms - (state.finish_time - self._start_race_time)) / 1000)
+            reward += cfg.finish_bonus + cfg.finish_time_bonus_per_s * time_left_s
+        elif not state.in_race:
+            terminated, reason = True, "left_race"
+        elif proj.distance > cfg.max_center_distance_m:
+            terminated, reason = True, "off_track"
+        elif state.race_time - self._best_s_time > cfg.no_progress_ms:
+            terminated, reason = True, "no_progress"
+        elif elapsed >= cfg.max_episode_ms:
+            truncated, reason = True, "time_limit"
+
+        self._prev_action = a
+        self.last_step_real_ms = real_dt * 1000
+        obs = self.obs_builder.build(state, proj, a)
+        info = self._info(state, proj)
+        info.update(race_dt_ms=race_dt, reason=reason)
+        return obs, float(reward), terminated, truncated, info
+
+    def close(self):
+        if self.client.connected:
+            self.client.continue_()
+            self.client.close()
+
+    # ------------------------------------------------------------------ extras
+
+    def save_state(self) -> bytes:
+        """Savestate of the current tick, e.g. for curriculum start points."""
+        return self.client.save_state()
+
+    def set_game_speed(self, speed: float) -> None:
+        self.client.set_speed(speed)
+
+    @property
+    def layout(self) -> dict[str, slice]:
+        return self.obs_builder.layout
+
+    # ------------------------------------------------------------------ internals
+
+    def _info(self, state: CarState, proj: Projection) -> dict:
+        return {
+            "race_time_ms": state.race_time,
+            "progress_m": proj.s,
+            "progress": proj.s / self.centerline.length,
+            "speed_kmh": state.speed * 3.6,
+            "lateral_m": proj.lateral,
+            "center_distance_m": proj.distance,
+            "wall_contact": state.lateral_contact,
+            "finished": state.finished,
+            "finish_time_ms": state.finish_time if state.finished else None,
+        }
+
+    def _ensure_ready(self) -> None:
+        c = self.client
+        if not c.connected:
+            c.connect(wait_s=self.cfg.connect_timeout_s)
+            self._configure()
+        if self.start_state is None:
+            c.wait_for_race_start(restart=True, timeout_s=self.cfg.connect_timeout_s)
+            self._check_map()
+            if self.cfg.hide_race_ui:
+                c.toggle_ui(False)
+            self.start_state = c.save_state()
+            if not self.start_state:
+                raise TMIError("could not save the start state (not in a race?)")
+
+    def _configure(self) -> None:
+        """Runs while the plugin is paused on the hello."""
+        c, cfg = self.client, self.cfg
+        c.set_plugin_timeout(cfg.plugin_timeout_ms)
+        c.set_step_period(cfg.step_ms)
+        c.set_speed(cfg.game_speed)
+        for command in cfg.tmi_commands:
+            c.execute(command)
+        if cfg.autologin:
+            c.execute(f"set autologin {cfg.autologin}")
+
+        ping = c.ping()
+        if cfg.map and not (ping.in_race and self._on_expected_map()):
+            log.info("loading map %s", cfg.map)
+            c.execute(f"map {_quote(cfg.map)}")
+        elif not ping.in_race:
+            log.warning("the game is not in a race: load the map, or set `map` in the config")
+
+    def _on_expected_map(self) -> bool:
+        uid = self.centerline.meta.get("map_uid")
+        return uid is None or self.client.get_map().uid == uid
+
+    def _check_map(self) -> None:
+        uid = self.centerline.meta.get("map_uid")
+        if uid is None:
+            return
+        current = self.client.get_map()
+        if current.uid != uid:
+            log.warning(
+                "center line %s was recorded on '%s' but the game is on '%s'",
+                self.cfg.centerline,
+                self.centerline.meta.get("map_name"),
+                current.name,
+            )
+
+    def _rewind(self, start: bytes) -> CarState:
+        c = self.client
+        c.current_step()  # make sure the game is paused on a tick
+        if not c.rewind(start):
+            log.warning("rewind failed (not in a race); restarting the race")
+            c.wait_for_race_start(restart=True, timeout_s=self.cfg.connect_timeout_s)
+            if not c.rewind(start):
+                raise TMIError("rewind to the start state failed")
+        return c.get_state()
+
+    def _check_rotation(self, state: CarState) -> None:
+        if np.linalg.norm(state.local_speed) < 10.0:
+            return
+        self._rotation_checked = True
+        active, other = rotation_check(state)
+        if active > 0.1 and other < 0.05:
+            log.error(
+                "rotation convention looks transposed (error %.2f vs %.2f): "
+                "flip ROTATION_COLUMNS_ARE_AXES in tmnf_rl/env/geometry.py",
+                active,
+                other,
+            )
+        elif active > 0.1:
+            log.warning("could not confirm the rotation convention (errors %.2f / %.2f)", active, other)
+
+
+def _quote(path: str) -> str:
+    return path if path.startswith('"') else f'"{path}"'
+
+
+def make_env(config: EnvConfig | str | Path, port: int | None = None) -> TMNFEnv:
+    if not isinstance(config, EnvConfig):
+        config = EnvConfig.from_yaml(config)
+    if port is not None:
+        config = config.replace(port=port)
+    return TMNFEnv(config)
+
+
+def make_vec_env(config: EnvConfig | str | Path, ports: list[int]) -> gym.vector.AsyncVectorEnv:
+    """One subprocess per game instance (see tmnf_rl.tools.launch)."""
+    return gym.vector.AsyncVectorEnv([functools.partial(make_env, config, port) for port in ports])

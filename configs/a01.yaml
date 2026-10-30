@@ -1,0 +1,17 @@
+# A01-Race, with the center line taken from a replay:
+#   python -m tmnf_rl.tools.centerline_from_replay Example_replay.gbx   -> maps/A01-Race.npy
+# Every key is a field of tmnf_rl.env.config.EnvConfig; omitted keys use its defaults.
+
+centerline: maps/A01-Race.npy
+# Load A01 from the campaign menu before connecting. To load it by command instead,
+# put the map file under Documents/TrackMania/Tracks and give its path here.
+map: null
+
+step_ms: 50
+game_speed: 10.0
+max_episode_ms: 60000   # bronze is 38.03 s
+
+no_progress_ms: 2000
+max_center_distance_m: 25.0  # the replay follows a racing line, not the middle of the road
+
+include_progress: true
