@@ -1,0 +1,79 @@
+# Phase 4 (plan Option B): PPO seeded with the ES policy from configs/es_a01.yaml by distillation,
+# on A01-Race. Every key is a field of tmnf_rl.ppo.config.Phase4Config (PPOConfig's, plus Phase 4's).
+#   python -m tmnf_rl.tools.train_seeded --config configs/phase4_seeded.yaml
+# Its controls: phase4_scratch.yaml (these settings without the seed, same total_steps) and
+# phase4_scratch_phase3.yaml (Phase 3's settings, total_steps plus the ES run's steps). Keep this
+# file and phase4_scratch.yaml equal outside the "Seed" sections, or the comparison is not fair.
+# a01.yaml has no `map`: put every instance in a race on A01 (campaign menu) before starting.
+
+env: configs/a01.yaml
+group: phase4         # runs/phase4/phase4_seeded-<date>-<time>; records the ES run's steps in runs/phase4/group.json
+
+# Budget: training steps, the distillation data and the critic warm-up included.
+total_steps: 5000000
+n_steps: 512          # per instance per iteration: 4096 steps per update with 8 instances
+
+# Gentle PPO: the distilled actor already drives, so small, clipped steps.
+learning_rate: 0.0001
+epochs: 10
+minibatches: 4        # 1024 samples each with 8 instances
+gamma: 0.99
+gae_lambda: 0.95
+clip_coef: 0.1
+vf_coef: 0.5
+max_grad_norm: 0.5
+target_kl: null       # e.g. 0.02 to cut an update short if the policy moves too far
+ent_coef: 0.001       # small and constant: distillation sets the starting entropy
+ent_coef_final: 0.001
+ent_anneal_steps: 0
+seed: 0
+
+# Actor and critic: 52 -> 256 -> 256 -> 63 (Phase 3's size), whatever the ES network is.
+hidden: [256, 256]
+activation: tanh
+torch_threads: 4      # an update at 256x256 took 0.77 s on 1 thread, 0.51 s on 4 (2048 samples)
+
+eval_every: 25        # one greedy episode per instance every 25 PPO iterations, and after the last
+checkpoint_every: 25
+stop_after_finishes: 0
+collapse_window: 5    # iterations in the logged rolling completion rate (and the collapse guard's)
+
+ports: [8478, 8479, 8480, 8481, 8482, 8483, 8484, 8485]   # python -m tmnf_rl.tools.launch --n 8
+
+# ---------------------------------------------------------------- Seed (seeded run only)
+# center.npz of the ES run: the policy whose own episode finished 10 generations in a row.
+# Override with --seed-checkpoint. Its env_config.yaml (next to it) must build the same
+# observation as `env` above; train_seeded stops with the differences if not.
+seed_checkpoint: runs/phase4/es_a01/center.npz
+baseline_episodes: 16   # greedy episodes of the seed and of the distilled actor: 2 per instance
+
+# Distillation: 50k steps of the seed (argmax, or a random action 5% of the time), every state
+# labelled with the seed's action; then 20 epochs of cross-entropy, label smoothing set so that
+# the target's entropy is 5% of ln 63 = 0.21 nats (a smoothing of about 0.024). 10% held out.
+distill_steps: 50000
+distill_epsilon: 0.05
+distill_target_entropy: 0.05
+distill_epochs: 20
+distill_lr: 0.001
+distill_batch_size: 512
+distill_val_fraction: 0.1
+
+critic_warmup_steps: 75000   # actor frozen, critic only: about 19 iterations of 4096 steps
+critic_warmup_lr: 0.001      # the new critic learns from scratch: faster than PPO's 1e-4
+critic_warmup_ev: 0.9        # or end early once a fresh batch's explained variance reaches 0.9
+
+# Pull toward the distilled actor: + coef * KL(distilled || policy), coef from 0.1 down to 0 over
+# the first 1 M PPO steps.
+kl_anchor_coef: 0.1
+kl_anchor_schedule: linear   # or exponential
+kl_anchor_decay_steps: 1000000
+
+# Warn if, in the first 100 PPO iterations, the training episodes of 5 iterations in a row
+# (collapse_window) finish less than half as often as the distilled policy's did in the warm-up.
+# true: also roll back to the last networks above that line, halving the learning rate and the
+# clip range each time (up to 3 times).
+collapse_threshold: 0.5
+collapse_check_iterations: 100
+collapse_rollback: false
+max_rollbacks: 3
+rollback_factor: 0.5

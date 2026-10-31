@@ -103,10 +103,22 @@ class RolloutWorker:
         self._obs: np.ndarray | None = None  # observation of the episode in progress; None = start a new one
         self._episode: _Episode | None = None
 
-    def rollout(self, params: np.ndarray, n_steps: int, seed: int) -> Segment:
-        """`n_steps` steps of the policy with weights `params`; `seed` draws the actions and the episodes' env seeds."""
+    def rollout(
+        self,
+        params: np.ndarray,
+        n_steps: int,
+        seed: int,
+        spec: MLPSpec | None = None,
+        epsilon: float | None = None,
+    ) -> Segment:
+        """`n_steps` steps of the policy with weights `params`; `seed` draws the actions and the episodes' env seeds.
+
+        Actions are sampled from softmax(logits); with `epsilon` they are the argmax instead, or with
+        that probability a uniformly random action (Phase 4's distillation data). `spec`: the
+        network of `params` if not the worker's (the ES seed's).
+        """
         env, rng = self.env, np.random.default_rng(seed)
-        policy = MLPPolicy(self.spec, params)
+        policy = MLPPolicy(spec or self.spec, params)
         size = env.observation_space.shape[0]
         obs = np.zeros((n_steps, size), dtype=np.float32)
         next_obs = np.zeros((n_steps, size), dtype=np.float32)
@@ -123,7 +135,13 @@ class RolloutWorker:
                     episode_seed = int(rng.integers(2**31))
                     self._obs, _ = env.reset(seed=episode_seed)
                     self._episode = _Episode(episode_seed, env.timing_anomalies)
-                action = sample_action(policy.logits(self._obs), rng)
+                logits = policy.logits(self._obs)
+                if epsilon is None:
+                    action = sample_action(logits, rng)
+                elif rng.random() < epsilon:
+                    action = int(rng.integers(len(logits)))
+                else:
+                    action = int(np.argmax(logits))
                 ob, reward, term, trunc, info = env.step(action)
             except TMIError as err:
                 failures += 1
@@ -150,10 +168,10 @@ class RolloutWorker:
             timing_anomalies=env.timing_anomalies - anomalies0,
         )
 
-    def evaluate(self, params: np.ndarray, seed: int | None) -> EpisodeResult:
+    def evaluate(self, params: np.ndarray, seed: int | None, spec: MLPSpec | None = None) -> EpisodeResult:
         """One greedy episode from the start; the training episode in progress is abandoned."""
         self._obs = self._episode = None
-        return score(self.env, self.spec, params, seed, self.retries)
+        return score(self.env, spec or self.spec, params, seed, self.retries)
 
     def close(self) -> None:
         self.env.close()
@@ -162,10 +180,19 @@ class RolloutWorker:
 class Collector(Protocol):
     n_instances: int
 
-    def collect(self, params: np.ndarray, n_steps: int, seeds: Sequence[int]) -> list[Segment]:
-        """One rollout per instance, with seeds[k] on instance k."""
+    def collect(
+        self,
+        params: np.ndarray,
+        n_steps: int,
+        seeds: Sequence[int],
+        spec: MLPSpec | None = None,
+        epsilon: float | None = None,
+    ) -> list[Segment]:
+        """One rollout per instance, with seeds[k] on instance k (see RolloutWorker.rollout)."""
 
-    def evaluate(self, params: np.ndarray, seeds: Sequence[int | None]) -> list[EpisodeResult]:
+    def evaluate(
+        self, params: np.ndarray, seeds: Sequence[int | None], spec: MLPSpec | None = None
+    ) -> list[EpisodeResult]:
         """One greedy episode per instance, with seeds[k] on instance k."""
 
     def evaluate_on_all(self, params: np.ndarray, seed: int | None = None) -> list[EpisodeResult]:
@@ -181,13 +208,22 @@ class SerialCollector:
         self.workers = [RolloutWorker(TMNFEnv(config.replace(port=port)), spec) for port in ports]
         self.n_instances = len(self.workers)
 
-    def collect(self, params: np.ndarray, n_steps: int, seeds: Sequence[int]) -> list[Segment]:
+    def collect(
+        self,
+        params: np.ndarray,
+        n_steps: int,
+        seeds: Sequence[int],
+        spec: MLPSpec | None = None,
+        epsilon: float | None = None,
+    ) -> list[Segment]:
         _check_seeds(self.n_instances, seeds)
-        return [w.rollout(params, n_steps, seed) for w, seed in zip(self.workers, seeds)]
+        return [w.rollout(params, n_steps, seed, spec, epsilon) for w, seed in zip(self.workers, seeds)]
 
-    def evaluate(self, params: np.ndarray, seeds: Sequence[int | None]) -> list[EpisodeResult]:
+    def evaluate(
+        self, params: np.ndarray, seeds: Sequence[int | None], spec: MLPSpec | None = None
+    ) -> list[EpisodeResult]:
         _check_seeds(self.n_instances, seeds)
-        return [w.evaluate(params, seed) for w, seed in zip(self.workers, seeds)]
+        return [w.evaluate(params, seed, spec) for w, seed in zip(self.workers, seeds)]
 
     def evaluate_on_all(self, params: np.ndarray, seed: int | None = None) -> list[EpisodeResult]:
         return self.evaluate(params, [seed] * self.n_instances)
@@ -253,13 +289,22 @@ class ParallelCollector:
             self._conns.append(parent)
             self._procs.append(proc)
 
-    def collect(self, params: np.ndarray, n_steps: int, seeds: Sequence[int]) -> list[Segment]:
+    def collect(
+        self,
+        params: np.ndarray,
+        n_steps: int,
+        seeds: Sequence[int],
+        spec: MLPSpec | None = None,
+        epsilon: float | None = None,
+    ) -> list[Segment]:
         _check_seeds(self.n_instances, seeds)
-        return self._run_on_each([("rollout", params, n_steps, seed) for seed in seeds])
+        return self._run_on_each([("rollout", params, n_steps, seed, spec, epsilon) for seed in seeds])
 
-    def evaluate(self, params: np.ndarray, seeds: Sequence[int | None]) -> list[EpisodeResult]:
+    def evaluate(
+        self, params: np.ndarray, seeds: Sequence[int | None], spec: MLPSpec | None = None
+    ) -> list[EpisodeResult]:
         _check_seeds(self.n_instances, seeds)
-        return self._run_on_each([("evaluate", params, seed) for seed in seeds])
+        return self._run_on_each([("evaluate", params, seed, spec) for seed in seeds])
 
     def evaluate_on_all(self, params: np.ndarray, seed: int | None = None) -> list[EpisodeResult]:
         return self.evaluate(params, [seed] * self.n_instances)

@@ -146,12 +146,16 @@ def check_instances_agree(evaluator: Evaluator, params: np.ndarray, seed: int | 
 
 
 def train(cfg: ESConfig, run_dir: Path, state: TrainState, evaluator: Evaluator) -> TrainState:
-    """Runs generations up to cfg.generations or the stop criterion, updating state in place."""
+    """Runs generations up to cfg.generations, cfg.max_wall_hours or the stop criterion, updating state in place."""
     opt = state.optimizer
     if state.generation == 0 and evaluator.n_instances > 1:
         check_instances_agree(evaluator, opt.center, episode_seed(cfg, 0))
 
     while state.generation < cfg.generations:
+        if cfg.max_wall_hours is not None and state.wall_s >= cfg.max_wall_hours * 3600:
+            log.info("wall-clock cap reached (%s of %g h): stopping at generation %d",
+                     _duration(state.wall_s), cfg.max_wall_hours, state.generation)
+            break
         g = state.generation
         t0 = time.perf_counter()
         candidates = opt.ask()

@@ -186,7 +186,31 @@ both combined, from toy maps up to A01). User-facing setup and commands are in
   episodes here last ~2-4 s early (crash, no progress) and ~6-9 s once it
   finishes, so at 10x with 4 instances, ~8-10 s per generation and ~1-1.5 h
   for 500. Scale by the speed-up the benchmark shows actually holds.
-- Phase 0 (1734006) and Phase 1 (352384c) are committed. Do not commit unless asked.
+- **Phase 4 (ES-seeded PPO, plan Option B; PBT out of scope) is written and
+  tested offline only** (2026-10-31, at the user's request once Phase 3
+  worked: `runs/ppo_a01-20261031-123105`, analog steering, 6 instances,
+  10 M steps, best lap 24.47 s). No ES run on A01 existed (only toy90: 45
+  inputs, 9 actions), so the pipeline starts with `configs/es_a01.yaml`
+  (52 -> 64 -> 64 -> 63, 11,647 parameters, capped at 1000 generations / 4 h)
+  into `runs/phase4/es_a01`. Commands are in tmnf-rl-plan.md, Phase 4.
+  First version (same day) copied the ES weights into a 64x64 actor with
+  the logits divided by a temperature; on the fake track that seed was
+  near-uniform at T = 1 (finished 0/17 sampled episodes) and only finished
+  at T <= 0.02 (ES logits are small). After the user's review it was
+  replaced by **distillation** (no temperature, actor at T = 1, 256x256 by
+  default), two controls (same settings + same total_steps; Phase 3
+  settings + budget (b) incl. the ES steps via `runs/<group>/group.json`),
+  ES caps, rollback that halves lr and clip, the `throughput` and
+  `plot_group` tools, and budget (a)/(b) reporting in `compare_runs`. The
+  user also ruled out a savestate curriculum for ES (see Facts). Fake-track
+  smoke run of the distillation pipeline (scratch script, 2 instances, 60k
+  steps each): 10k labelled states with epsilon 0.05 (the seed still
+  finished 49/64 of those episodes), held-out agreement 98.7%, entropy 0.17
+  nats vs target 0.11; seed and distilled actor both 16/16 greedy at 8.37 s;
+  the sampled distilled policy finished 8/8 warm-up episodes; warm-up ended
+  early at EV 0.96 (lr 1e-3; at 3e-4 a new critic needed ~3x the steps).
+- Phase 0 (1734006), Phase 1 (352384c) and the Phase 3 results (7f902d0) are
+  committed; Phase 4 is not. Do not commit unless asked.
 - Offered, not done: extract the map embedded in a replay (body chunk
   0x03093002 holds a full .Challenge.Gbx) into the Tracks folder so TMI's
   `map` command can load it.
@@ -278,7 +302,10 @@ plugin plus a socket client, modeled on Linesight's `Python_Link.as`.
   rewind instead of hitting the finish screen.
 - Episodes: the env captures a savestate at race time 0 (giving up a race in
   progress if needed) and every `reset()` rewinds to it, so episodes replay
-  exactly. `reset(options={"start_state": bytes})` starts elsewhere (curriculum).
+  exactly. `reset(options={"start_state": bytes})` starts elsewhere, but per
+  the user (2026-10-31) a car rewound to a mid-race savestate does not start
+  with its speed, so no savestate curriculum (the plan's Phase 3 idea was
+  never built, and was ruled out for ES in Phase 4).
 
 ### Files that must stay in sync
 
@@ -523,6 +550,68 @@ plugin plus a socket client, modeled on Linesight's `Python_Link.as`.
   `entropy_coef(train_steps)` anneals linearly from `ent_coef` to
   `ent_coef_final` over `ent_anneal_steps` (0 = constant).
 
+### ES-seeded PPO (`tmnf_rl/ppo/seed.py`, `seeded.py`, Phase 4)
+
+- `Phase4Config` (in `ppo/config.py`) subclasses `PPOConfig`: redeclared
+  defaults (lr 1e-4, clip 0.1, entropy 0.001 constant, hidden (256, 256),
+  torch_threads 4, `total_steps` counts distillation data + warm-up + PPO)
+  plus `group`, `match_total_budget`, seed, distillation, warm-up, KL anchor
+  and guard fields. No `seed_checkpoint` = a control: `distill_steps`,
+  `critic_warmup_steps` and `kl_anchor_coef` must then be 0 (else raise); a
+  seeded run needs `distill_steps` and may not `match_total_budget`.
+  `kl_anchor_coef_at(ppo_steps)`: linear, or exponential
+  `(e^(-5f) - e^-5) / (1 - e^-5)` (exactly 0 at f = 1);
+  `rollback_scale(k)` = `rollback_factor ** k`.
+- `env/compat.py`: `observation_differences(a, b)` = every `EnvConfig` field
+  except `REWARD_AND_TERMINATION_FIELDS` and `RUNTIME_FIELDS`, with
+  `centerline`/`walls` compared by file content (a new EnvConfig field is
+  compared strictly unless listed); `other_differences` for the logged
+  reward/termination ones. There is no learned observation normalization.
+- `seed.py` (torch-free): `load_seed(path, env_cfg, seed_env_config=None)`
+  raises `SeedMismatchError` unless the checkpoint's obs size and action
+  count are the env's and its env config (next to it) has no observation
+  differences; the seed's hidden layers are irrelevant. `es_run_budget(seed)`
+  reads the ES run's log.csv (whole run's `env_steps`, `env_steps_to_seed`,
+  wall time). `label_smoothing_for_entropy(n, nats)` solves torch's
+  smoothing (label 1 - s + s/n, others s/n) by bisection.
+- `seeded.py`: `SeededState(TrainState)` adds phase (distill/warmup/ppo),
+  ppo/distill/warm-up counters, `distillation` report, `seed_baseline`,
+  `baseline` (distilled actor), `guard_baseline`, `window`, `rollbacks` (all
+  in `state.pt`). `start_run` returns `(cfg, state)` (cfg with the budget
+  resolved from group.json under `match_total_budget`); `train(cfg, run_dir,
+  state, collector)` loads the seed (`seed.npz`) and the anchor itself.
+  Order: `check_instances_agree`; distill rounds (`collector.collect(seed
+  params, n_steps, seeds key 6, spec=seed.spec, epsilon=...)`: the collector
+  now takes another network's spec and plays epsilon-greedy; labels = seed
+  argmax recomputed in the learner; `distill_data.npz` saved every round and
+  truncated to `state.distill_steps` on resume); `distill_actor` (actor-only
+  Adam, `F.cross_entropy(label_smoothing=...)`, split seed key 7, grads
+  cleared after; report with val/train accuracy, val entropy, losses, label
+  shares) → `distilled.npz`; baselines (seed via `evaluate(..., spec=)` and
+  distilled actor, same seeds key 5); warm-up (actor frozen, critic-only
+  Adam, EV on the fresh batch); `_arm_guard` (warm-up completion, else
+  greedy; `last_good.pt`; warns if sampled completion < half greedy:
+  distill_target_entropy too high); PPO. The KL anchor is the frozen
+  distilled actor (`agent.frozen_policy`): shared `Batch.anchor_log_probs` +
+  `ppo_update(..., kl_coef)`; without it Phase 2/3 updates are unchanged.
+  Every PPO iteration sets lr = learning_rate × scale and passes clip_coef ×
+  scale (logged as `learning_rate`, `clip_coef`); a rollback restores agent
+  + optimizer from `last_good.pt` and increments `rollbacks`. Guard:
+  `CompletionGuard` over `state.window`, fed in every run (no baseline = no
+  limit); a good window saves the pre-update snapshot as `last_good.pt`.
+  `eval_every`, `checkpoint_every`, `policy_iNNNN` count PPO iterations;
+  `iteration` counts all. Every log row has the same columns (`phase`,
+  PPO's, `ppo_iteration`, `ppo_steps`, `distill_steps`, `warmup_steps`,
+  `completion_rate`, `completion_window`, `collapse`, `rollbacks`, stats incl.
+  `learning_rate`, `clip_coef`, `distill_accuracy`, blanks where n/a). The
+  seeded run writes `runs/<group>/group.json` (`es`, `seeded_run`,
+  `seeded_total_steps`, `total_budget` = ES env_steps + total_steps).
+- `eval/compare.py`: `summarize` → `EvalSummary` (completion, best/mean lap,
+  mean return/progress), `evaluate_policy` (env seeds 0..n-1 over the
+  instances), `load_for_eval`, `resolve_checkpoint` (run dir → policy.npz or
+  center.npz), `checkpoint_label`, `format_table`. It imports `es.pool`
+  inside the function: `tmnf_rl.es` imports `tmnf_rl.eval`.
+
 ### Tools (`python -m tmnf_rl.tools.<name>`)
 
 `install_plugin`, `probe`, `record_centerline` (drive a lap yourself),
@@ -534,7 +623,20 @@ diverge and equal ones match), `drive_baseline`, `benchmark`
 on ES and PPO `.npz`), `train_ppo` (`--config` or `--resume`,
 `--total-steps`), `compare_runs` (ES and PPO run dirs: steps and wall time to
 the first finish and the first deployed finish, i.e. ES center / all PPO
-greedy episodes; best and last laps; `--plot` 2×2 PNG via matplotlib),
+greedy episodes; best and last laps; `--plot` 2×2 PNG via matplotlib;
+`--group DIR` adds every run dir with a log.csv in DIR; Phase 4 runs show as
+`ppo seeded` / `ppo scratch`; with a Phase 4 run, a budget table at (a) the
+seeded run's PPO-phase steps and (b) its total incl. ES, flagging runs that
+ended earlier), `train_seeded` (Phase 4, `--config` or `--resume`,
+`--seed-checkpoint`, `--total-steps`; default run dir
+`runs/<group>/<config stem>-<date>-<time>`), `compare_policies`
+(deterministic table of any .npz or run dirs, `--episodes`, `--ports`),
+`plot_group` (overlay of a group's runs: rolling completion and best lap vs
+training steps, `--es-offset`; reuses compare_runs' loader and palette),
+`throughput` (time-based, one process per port, `--counts 6 8`,
+`--seconds`, `--policy`: aggregate and per-instance steps/s, tick-interval
+and wall-time stats; the older `benchmark` steps all instances in lockstep),
+`train_es` also takes `--max-hours` (ESConfig `max_wall_hours`),
 `build_walls` (wall map for the rays from a map or replay plus the env's
 center line; reports line points off the floor and closest approaches per
 200 m; `--plot` draws it as the game's top view, x up and z right).
@@ -653,8 +755,13 @@ center line; reports line points off the floor and closest approaches per
 
 ## Testing
 
-`python -m pytest`: 101 tests, ~28 s, no game needed (`test_ppo.py` and
-`test_ppo_training.py` import torch); `python -m pytest -m slow` adds an ES
+`python -m pytest`: 117 tests, ~25-30 s, no game needed (`test_ppo.py`,
+`test_ppo_training.py` and `test_phase4.py` import torch; the last covers
+seed checks, label smoothing, distillation, epsilon-greedy rollouts of
+another network, actor freezing, the KL anchor and schedules, the collapse
+guard and rollback with lr/clip halving, the ES wall-clock cap, throughput,
+and the seeded run plus both controls, budgets, compare_runs, plot_group and
+compare_policies end to end on the fake game); `python -m pytest -m slow` adds an ES
 run and a PPO run that must learn to finish the fake track (~25 s and ~13 s).
 With the new reward, noise and boost all on, the ES run's center finishes from
 generation 12 (the boost never fires there: same_actions stays below 30%).

@@ -1,0 +1,47 @@
+# Phase 4, control 2: PPO from scratch with Phase 3's settings (configs/ppo_a01.yaml) at 256x256,
+# on A01-Race, with the seeded run's whole budget: its total_steps plus the ES run's environment
+# steps, read from runs/phase4/group.json (match_total_budget). Start it after the seeded run.
+# Every key is a field of tmnf_rl.ppo.config.Phase4Config (PPOConfig's, plus Phase 4's).
+#   python -m tmnf_rl.tools.train_seeded --config configs/phase4_scratch_phase3.yaml
+# a01.yaml has no `map`: put every instance in a race on A01 (campaign menu) before starting.
+
+env: configs/a01.yaml
+group: phase4         # runs/phase4/phase4_scratch_phase3-<date>-<time>
+
+# Replaced by group.json's total budget (the seeded run's 5 M plus the ES run's steps); the value
+# here only has to pass validation.
+match_total_budget: true
+total_steps: 5000000
+n_steps: 512          # per instance per iteration: 4096 steps per update with 8 instances
+
+# Phase 3 (ppo_a01.yaml)
+learning_rate: 0.0003
+epochs: 10
+minibatches: 4
+gamma: 0.99
+gae_lambda: 0.95
+clip_coef: 0.2
+vf_coef: 0.5
+max_grad_norm: 0.5
+target_kl: null
+ent_coef: 0.02
+ent_coef_final: 0.002
+ent_anneal_steps: 3000000
+seed: 0
+
+hidden: [256, 256]
+activation: tanh
+torch_threads: 4
+
+eval_every: 25
+checkpoint_every: 25
+stop_after_finishes: 0
+collapse_window: 5    # iterations in the logged rolling completion rate (no guard without a seed)
+
+ports: [8478, 8479, 8480, 8481, 8482, 8483, 8484, 8485]   # python -m tmnf_rl.tools.launch --n 8
+
+# No seed: no distillation, baselines, critic warm-up, KL anchor or collapse guard.
+seed_checkpoint: null
+distill_steps: 0
+critic_warmup_steps: 0
+kl_anchor_coef: 0.0

@@ -176,6 +176,9 @@ class Batch:
     advantages: torch.Tensor  # normalized over the batch
     returns: torch.Tensor  # value targets: advantages (unnormalized) + values
     explained_variance: float
+    # Phase 4: log-softmax of the frozen seed policy on obs, (N, n_actions); ppo_update then adds
+    # kl_coef * KL(seed || policy) to the loss and reports the KL.
+    anchor_log_probs: torch.Tensor | None = None
 
     def __len__(self) -> int:
         return len(self.actions)
@@ -215,8 +218,13 @@ def ppo_update(
     cfg: PPOConfig,
     ent_coef: float,
     rng: np.random.Generator,
+    kl_coef: float = 0.0,
 ) -> dict[str, float]:
-    """Clipped-surrogate PPO epochs over shuffled minibatches; returns their mean statistics."""
+    """Clipped-surrogate PPO epochs over shuffled minibatches; returns their mean statistics.
+
+    With batch.anchor_log_probs, kl_coef times the mean KL(seed || policy) over the minibatch's
+    states joins the loss (Phase 4's KL anchor), and its mean is reported as kl_anchor.
+    """
     n = len(batch)
     size = math.ceil(n / cfg.minibatches)
     totals: dict[str, float] = {}
@@ -236,6 +244,11 @@ def ppo_update(
             policy_loss = torch.max(-adv * ratio, -adv * ratio.clamp(1 - cfg.clip_coef, 1 + cfg.clip_coef)).mean()
             value_loss = 0.5 * ((agent.value(batch.obs[idx]) - batch.returns[idx]) ** 2).mean()
             loss = policy_loss - ent_coef * entropy + cfg.vf_coef * value_loss
+            if batch.anchor_log_probs is not None:
+                anchor = batch.anchor_log_probs[idx]
+                kl_anchor = (anchor.exp() * (anchor - log_p)).sum(-1).mean()
+                loss = loss + kl_coef * kl_anchor
+                totals["kl_anchor"] = totals.get("kl_anchor", 0.0) + kl_anchor.item()
 
             optimizer.zero_grad()
             loss.backward()

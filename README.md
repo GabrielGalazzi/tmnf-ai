@@ -3,8 +3,9 @@
 An attempt to train an AI to beat simple maps in Trackmania Nations Forever.
 The full roadmap is in [tmnf-rl-plan.md](tmnf-rl-plan.md). This repository
 currently covers **Phase 0 (infrastructure)**, **Phase 1 (evolution
-strategies on a toy map)** and **Phase 2 (PPO on the same map, compared with
-ES)**.
+strategies on a toy map)**, **Phase 2 (PPO on the same map, compared with
+ES)**, PPO on A01 (Phase 3) and **Phase 4 (PPO seeded with an ES policy,
+against PPO from scratch)**.
 
 ## How it talks to the game
 
@@ -22,8 +23,8 @@ rewinding to a savestate taken at race time 0, so runs replay exactly.
 ```
 tmnf_rl/env/     bridge client, Gymnasium env, center line, observation, baseline controller
 tmnf_rl/es/      MLP policy, OpenAI-ES, sep-CMA-ES, worker pool, training loop (Phase 1)
-tmnf_rl/ppo/     PPO: rollout workers, actor-critic (torch), training loop (Phase 2)
-tmnf_rl/eval/    episode rollout, input-script export
+tmnf_rl/ppo/     PPO: rollout workers, actor-critic (torch), training loop (Phase 2); ES-seeded PPO (Phase 4)
+tmnf_rl/eval/    episode rollout, input-script export, side-by-side deterministic evaluation
 tmnf_rl/tools/   command-line tools (below)
 plugin/          TMInterface plugin
 configs/         environment configs (YAML, fields of EnvConfig)
@@ -252,6 +253,36 @@ the policy as deployed), the counterpart of the ES center.
 
 PPO settings are the fields of [tmnf_rl/ppo/config.py](tmnf_rl/ppo/config.py).
 
+## Phase 4: ES-seeded PPO
+
+The design, the handoff steps and the exact commands are in
+[tmnf-rl-plan.md](tmnf-rl-plan.md) (Phase 4). In short: ES on A01
+(`configs/es_a01.yaml`, capped by generations and wall time) finds a policy
+that finishes. The seed plays with a little epsilon noise, and every state it
+visits is labelled with its action (the loader refuses a seed whose
+observation differs). A new 256 × 256 actor learns those labels by
+label-smoothed cross-entropy, at a configurable target entropy. A new critic
+is then warmed up with the actor frozen, and PPO runs with small steps and a
+decaying KL pull toward the distilled actor, while a guard watches the
+completion rate. Two controls run from scratch: the same PPO with the same
+step budget, and Phase 3's PPO with the seeded run's whole budget, ES
+included. `compare_runs` reports the runs at equal PPO-phase steps and at
+equal total steps.
+
+```powershell
+python -m tmnf_rl.tools.throughput --config configs/a01.yaml --ports 8478 8479 8480 8481 8482 8483 8484 8485 --counts 6 8
+python -m tmnf_rl.tools.train_es --config configs/es_a01.yaml --run-dir runs/phase4/es_a01
+python -m tmnf_rl.tools.train_seeded --config configs/phase4_seeded.yaml
+python -m tmnf_rl.tools.train_seeded --config configs/phase4_scratch.yaml
+python -m tmnf_rl.tools.train_seeded --config configs/phase4_scratch_phase3.yaml
+python -m tmnf_rl.tools.compare_runs --group runs/phase4 --plot runs/phase4/curves.png
+python -m tmnf_rl.tools.plot_group runs/phase4 --es-offset
+python -m tmnf_rl.tools.compare_policies runs/phase4/es_a01/center.npz runs/phase4/phase4_seeded-<date>-<time> runs/phase4/phase4_scratch-<date>-<time> --ports 8478 8479 8480 8481 8482 8483 8484 8485
+```
+
+Settings are the fields of `Phase4Config` in
+[tmnf_rl/ppo/config.py](tmnf_rl/ppo/config.py).
+
 ## Using the environment
 
 ```python
@@ -280,6 +311,7 @@ print(info["reason"], info["finish_time_ms"])
 - Episodes end on finish, off track (more than 20 m from the line), no
   progress for 2 s, or the time limit (truncation).
 - `reset(options={"start_state": env.save_state()})` starts from any
-  savestate, for the Phase 3 curriculum.
+  savestate. A car rewound to a mid-race savestate does not start with its
+  speed, though, so this does not give a savestate curriculum.
 - `make_vec_env(config, ports)` gives a Gymnasium `AsyncVectorEnv` over
   several game instances.

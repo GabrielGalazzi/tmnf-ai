@@ -40,12 +40,16 @@ class ESConfig:
     eval_center_every: int = 1  # also score the unperturbed policy every N generations (0 = never)
     checkpoint_every: int = 25  # keep a copy of the center policy every N generations
     stop_after_finishes: int = 0  # stop once the center has finished this many evaluations in a row (0 = never)
+    # Caps: `generations` above, and the training wall time (generations only, resumed runs included)
+    max_wall_hours: float | None = None
 
     def __post_init__(self):
         if self.algorithm not in ALGORITHMS:
             raise ValueError(f"unknown algorithm {self.algorithm!r}, expected one of {ALGORITHMS}")
         if self.algorithm == "openai_es" and self.population % 2:
             raise ValueError(f"openai_es needs an even population (mirrored pairs), got {self.population}")
+        if self.max_wall_hours is not None and self.max_wall_hours <= 0:
+            raise ValueError(f"max_wall_hours must be positive (or null), got {self.max_wall_hours}")
         if self.sigma_max:
             if self.sigma_max < self.sigma:
                 raise ValueError(f"sigma_max ({self.sigma_max}) must be 0 or at least sigma ({self.sigma})")

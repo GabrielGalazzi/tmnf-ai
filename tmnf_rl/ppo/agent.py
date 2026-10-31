@@ -47,6 +47,13 @@ def _set_flat(net: nn.Sequential, spec: MLPSpec, params: np.ndarray) -> None:
             layer.bias.copy_(torch.as_tensor(b))
 
 
+def frozen_policy(policy: MLPPolicy) -> nn.Sequential:
+    """The policy's MLP as a torch module without gradients: Phase 4's fixed KL anchor."""
+    net = _mlp(policy.spec)
+    _set_flat(net, policy.spec, policy.params)
+    return net.requires_grad_(False)
+
+
 class ActorCritic(nn.Module):
     def __init__(self, spec: MLPSpec):
         super().__init__()

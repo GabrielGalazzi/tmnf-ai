@@ -1,0 +1,36 @@
+# Phase 4, step 1: OpenAI-ES on A01-Race, to find a policy that finishes: the seed of
+# configs/phase4_seeded.yaml. Every key is a field of tmnf_rl.es.config.ESConfig.
+#   python -m tmnf_rl.tools.train_es --config configs/es_a01.yaml --run-dir runs/phase4/es_a01
+# The run directory is fixed so that phase4_seeded.yaml can name runs/phase4/es_a01/center.npz,
+# and compare_runs --group runs/phase4 shows it next to the two PPO runs.
+# a01.yaml has no `map`: put every instance in a race on A01 (campaign menu) before starting.
+
+env: configs/a01.yaml   # 52 inputs, 63 analog steering actions
+
+algorithm: openai_es
+# Caps, whichever comes first (and stop_after_finishes below): extend a run that hit one with
+#   python -m tmnf_rl.tools.train_es --resume runs/phase4/es_a01 --generations 2000 --max-hours 8
+generations: 1000
+max_wall_hours: 4.0   # training wall time, resumed runs included
+population: 48        # 24 mirrored pairs, one episode each
+sigma: 0.02
+learning_rate: 0.01
+weight_decay: 0.005
+# Mutation boost, as on the toy map: without it the population stopped exploring by generation 6.
+sigma_max: 0.2
+stall_fraction: 0.5
+sigma_growth: 1.5
+seed: 0
+
+# 52 -> 64 -> 64 -> 63: 11,647 parameters, the size ES handles well (plan: 5k-10k). The PPO actor
+# learns this policy's actions by distillation, so it can be larger (256x256 in phase4_seeded.yaml).
+hidden: [64, 64]
+activation: tanh
+
+eval_center_every: 1    # the center's episode each generation: the seed is the center, not a lucky candidate
+checkpoint_every: 25
+# Stop once the center has finished 10 generations in a row, each from another first_steer_noise
+# offset: center.npz is then a policy that finishes reliably, which is what PPO should start from.
+stop_after_finishes: 10
+
+ports: [8478, 8479, 8480, 8481, 8482, 8483, 8484, 8485]   # python -m tmnf_rl.tools.launch --n 8
