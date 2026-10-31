@@ -86,6 +86,8 @@ class _Episode:
             actions=tuple(self.actions),
             seed=self.seed,
             landing_bonus=bool(info["landing_bonus"]),
+            slide_reward=float(info["slide_reward_total"]),
+            zone_slip_deg=info["zone_slip_deg"],
             real_s=time.perf_counter() - self.t0,
             timing_anomalies=timing_anomalies - self.anomalies0,
         )

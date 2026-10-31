@@ -15,6 +15,8 @@ max_center_distance_m: 20.0
 
 lookahead_m: [5, 10, 15, 20, 30, 40, 50, 60, 80, 100]
 include_progress: true
+# Tilt (pitch and roll), angular velocity on all three axes, gear and turning rate: 45 -> 53 inputs.
+include_car_dynamics: true
 
 progress_reward_per_m: 0.1
 time_penalty: 0.01

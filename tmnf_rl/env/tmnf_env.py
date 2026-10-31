@@ -11,11 +11,10 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
-from .actions import ACTIONS, N_ACTIONS, NO_OP
 from .centerline import Centerline, Projection
 from .client import TMIClient, TMIError
 from .config import EnvConfig
-from .geometry import rotation_check
+from .geometry import rotation_check, slip_angle_deg
 from .observation import OBS_CLIP, ObservationBuilder
 from .protocol import STEER_FULL
 from .state import CarState
@@ -45,9 +44,10 @@ class TMNFEnv(gym.Env):
                         self.walls.meta.get("map_uid"), self.centerline.meta.get("map_uid"))
         self.obs_builder = ObservationBuilder(
             self.centerline, config.lookahead_m, config.max_center_distance_m, config.include_progress,
-            self.walls, config.ray_max_m,
+            self.walls, config.ray_max_m, config.include_car_dynamics, config.actions,
         )
-        self.action_space = spaces.Discrete(N_ACTIONS)
+        self.actions = config.actions
+        self.action_space = spaces.Discrete(self.actions.n)
         self.observation_space = spaces.Box(-OBS_CLIP, OBS_CLIP, (self.obs_builder.size,), np.float32)
 
         self.client = client or TMIClient(port=config.port)
@@ -60,7 +60,7 @@ class TMNFEnv(gym.Env):
         self._s = 0.0
         self._best_s = 0.0
         self._best_s_time = 0
-        self._prev_action = NO_OP
+        self._prev_action = self.actions.no_op
         self._steps = 0
         self._stall_penalty = 0.0  # per-step penalties since the last progress
         # Flights: first airborne tick of the current one (None on the ground), whether it took off
@@ -68,9 +68,11 @@ class TMNFEnv(gym.Env):
         self._air_start: int | None = None
         self._air_start_final = False
         self._landing_time: int | None = None
-        # Slide zones: the previous step's speed and, per zone entered, the fastest speed reached there.
-        self._speed_kmh = 0.0
+        # Slide zones: the previous step's speed, the episode's top speed and, per zone entered, the
+        # fastest speed reached there; episode totals for info (slide reward, |slip| over zone steps).
+        self._speed_kmh = self._top_kmh = 0.0
         self._zone_best: dict[int, float] = {}
+        self._slide_total, self._zone_slip_sum, self._zone_steps = 0.0, 0.0, 0
         self.first_steer_offset: int | None = None  # first_steer_noise: analog units added on the first step
         self.timing_anomalies = 0  # control ticks whose race-time spacing != step_ms
         # Wall-clock time of the last step (game simulation + round trip). Kept
@@ -91,11 +93,13 @@ class TMNFEnv(gym.Env):
         self._start_race_time = self._last_race_time = state.race_time
         self._s = self._best_s = proj.s
         self._best_s_time = state.race_time
-        self._prev_action = NO_OP
+        self._prev_action = self.actions.no_op
         self._steps = 0
         self._stall_penalty = 0.0
         self._air_start, self._air_start_final, self._landing_time = None, False, None
-        self._speed_kmh, self._zone_best = state.speed * 3.6, {}
+        self._speed_kmh = self._top_kmh = state.speed * 3.6
+        self._zone_best = {}
+        self._slide_total, self._zone_slip_sum, self._zone_steps = 0.0, 0.0, 0
         if self.cfg.first_steer_noise:
             k = int(self.cfg.first_steer_noise * STEER_FULL)
             self.first_steer_offset = int(self.np_random.integers(-k, k, endpoint=True))
@@ -133,7 +137,9 @@ class TMNFEnv(gym.Env):
         if airborne and final_jump:
             distance_penalty = 0.0
             reward += cfg.final_jump_reward_per_m * self._speed_to_finish(state) * cfg.step_ms / 1000
-        slide_reward = self._slide_reward(state, proj.s)
+        slip_deg = slip_angle_deg(state.rotation, state.linear_speed)
+        slide_reward = self._slide_reward(state, proj.s, slip_deg)
+        self._slide_total += slide_reward
         reward += slide_reward
         penalty = cfg.time_penalty + distance_penalty
         reward -= penalty
@@ -159,7 +165,9 @@ class TMNFEnv(gym.Env):
             terminated, reason = True, "off_track"
         elif state.race_time - self._best_s_time > cfg.no_progress_ms:
             terminated, reason = True, "no_progress"
-            if cfg.refund_stall_penalties:
+            # Only after some progress: a car that never left the start did not crash, and a
+            # refund there makes reversing or standing still a safe 0 that beats driving slowly.
+            if cfg.refund_stall_penalties and self._best_s_time > self._start_race_time:
                 reward += self._stall_penalty
         elif elapsed >= cfg.max_episode_ms:
             truncated, reason = True, "time_limit"
@@ -168,7 +176,11 @@ class TMNFEnv(gym.Env):
         self.last_step_real_ms = real_dt * 1000
         obs = self.obs_builder.build(state, proj, a)
         info = self._info(state, proj)
-        info.update(race_dt_ms=race_dt, reason=reason, landing_bonus=landing_bonus, slide_reward=slide_reward)
+        info.update(
+            race_dt_ms=race_dt, reason=reason, landing_bonus=landing_bonus, slide_reward=slide_reward,
+            slip_deg=slip_deg, slide_reward_total=self._slide_total,
+            zone_slip_deg=self._zone_slip_sum / self._zone_steps if self._zone_steps else None,
+        )
         return obs, float(reward), terminated, truncated, info
 
     def close(self):
@@ -220,17 +232,26 @@ class TMNFEnv(gym.Env):
             return self._air_start_final and state.race_time - self._air_start >= cfg.landing_min_air_ms
         return self._landing_time is not None and state.finish_time - self._landing_time <= cfg.landing_window_ms
 
-    def _slide_reward(self, state: CarState, s: float) -> float:
-        """slide_reward_per_kmh times the km/h gained, while sliding, above the zone's best (see EnvConfig)."""
+    def _slide_reward(self, state: CarState, s: float, slip_deg: float) -> float:
+        """slide_reward_per_kmh times the km/h gained in a slide zone, while sliding (see EnvConfig)."""
+        cfg = self.cfg
         speed = state.speed * 3.6
         previous, self._speed_kmh = self._speed_kmh, speed
-        zone = next((k for k, (lo, hi) in enumerate(self.cfg.slide_zones_m) if lo <= s < hi), None)
+        top, self._top_kmh = self._top_kmh, max(self._top_kmh, speed)
+        zone = next((k for k, (lo, hi) in enumerate(cfg.slide_zones_m) if lo <= s < hi), None)
         if zone is None:
             return 0.0
-        best = self._zone_best.get(zone, previous)  # entering the zone: measured from the step before
-        self._zone_best[zone] = max(best, speed)
-        if state.wheel_sliding.any() and speed > best:
-            return self.cfg.slide_reward_per_kmh * (speed - best)
+        self._zone_slip_sum += abs(slip_deg)
+        self._zone_steps += 1
+        if cfg.slide_full_slip_deg is None:
+            best = self._zone_best.get(zone, previous)  # entering the zone: measured from the step before
+            self._zone_best[zone] = max(best, speed)
+            sliding = 1.0 if state.wheel_sliding.any() else 0.0
+        else:
+            best = top
+            sliding = min(1.0, abs(slip_deg) / cfg.slide_full_slip_deg)
+        if sliding and speed > best:
+            return cfg.slide_reward_per_kmh * (speed - best) * sliding
         return 0.0
 
     def _speed_to_finish(self, state: CarState) -> float:
@@ -242,24 +263,29 @@ class TMNFEnv(gym.Env):
     def _send_action(self, a: int) -> None:
         """Sends the inputs and lets the game run to the next control tick.
 
-        With first_steer_noise the first step steers through the analog input
-        instead: the action's steering (full lock or straight) plus the offset
-        drawn at reset, pointing inward at full lock. The second step sets the
-        analog input back to 0, before the binary inputs, in case the game
-        lets whichever input changed last win (unverified).
+        With analog steering every step sends the action's steering through
+        the analog input, after releasing the binary keys.
+
+        With first_steer_noise the first step adds the offset drawn at reset
+        to the action's steering, pointing inward at full lock. With binary
+        steering that step steers through the analog input instead, and the
+        second step sets the analog input back to 0, before the binary inputs,
+        in case the game lets whichever input changed last win (unverified).
         """
-        inputs = ACTIONS[a]
+        inputs = self.actions.inputs(a)
         offset = self.first_steer_offset  # None without first_steer_noise
-        if offset is None or self._steps > 1:
-            self.client.act(*inputs)
-        elif self._steps == 0:
-            if inputs.left or inputs.right:
-                steer = (STEER_FULL - abs(offset)) * (1 if inputs.right else -1)
-            else:
-                steer = offset
+        first = offset is not None and self._steps == 0
+        if self.actions.analog or first:
+            steer = self.actions.steer_units(a)
+            if first:
+                steer += offset
+                if abs(steer) > STEER_FULL:  # past full lock: the offset points inward instead
+                    steer = int(np.sign(steer)) * (STEER_FULL - abs(offset))
             self.client.act(False, False, inputs.accelerate, inputs.brake, steer=steer)
-        else:
+        elif offset is not None and self._steps == 1:
             self.client.set_steer(0)
+            self.client.act(*inputs)
+        else:
             self.client.act(*inputs)
 
     def _ensure_ready(self) -> None:

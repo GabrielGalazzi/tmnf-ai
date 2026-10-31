@@ -57,6 +57,11 @@ def main() -> None:
             f"the policy expects {policy.spec.obs_size} observations but {config_path} gives "
             f"{env.observation_space.shape[0]} (different lookahead_m or include_progress?)"
         )
+    if policy.spec.n_actions != env.action_space.n:
+        raise SystemExit(
+            f"the policy has {policy.spec.n_actions} actions but {config_path} gives {env.action_space.n} "
+            f"(different analog_steer_step?)"
+        )
     recorded = policy.meta.get("result")
     origin = "".join(f", {key} {policy.meta[key]}" for key in ("generation", "iteration") if key in policy.meta)
     print(f"{args.policy}: {policy.spec.n_params} parameters{origin}, env config {config_path}")
@@ -73,17 +78,17 @@ def main() -> None:
 
     if args.export_inputs:
         args.export_inputs.parent.mkdir(parents=True, exist_ok=True)
-        args.export_inputs.write_text(tmi_input_script(clean.actions, cfg.step_ms, args.offset_ms))
+        script = tmi_input_script(clean.actions, cfg.step_ms, args.offset_ms, env.actions, env.first_steer_offset)
+        args.export_inputs.write_text(script)
         print(f"inputs written to {args.export_inputs} (copy to Documents/TMInterface/Scripts, then `load` it)")
-        if env.first_steer_offset:
-            print("  the script leaves out the first step's analog steering offset, so the replay may drift")
 
     if args.perturbed:
         rng = np.random.default_rng(args.seed)
         laps = []
         for k in range(args.perturbed):
             n = int(rng.integers(1, args.prefix_steps + 1))
-            r = run_episode(env, policy, prefix=random_actions(n, seed=args.seed + 1 + k), seed=args.seed + 1 + k)
+            prefix = random_actions(n, seed=args.seed + 1 + k, actions=env.actions)
+            r = run_episode(env, policy, prefix=prefix, seed=args.seed + 1 + k)
             if r.finished:
                 laps.append(r.finish_time_ms / 1000)
             print(f"  perturbed {k + 1:>3}: {n:>3} random steps, then {r.summary()}")

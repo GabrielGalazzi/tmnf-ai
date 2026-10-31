@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from tmnf_rl.env.actions import action_index
+from tmnf_rl.env.actions import BINARY, ActionSet
 from tmnf_rl.env.tmnf_env import TMNFEnv
 
 Policy = Callable[[np.ndarray], int]
@@ -31,6 +31,8 @@ class EpisodeResult:
     actions: tuple[int, ...]
     seed: int | None = None  # passed to env.reset (draws the env's first_steer_noise)
     landing_bonus: bool = False  # the finish earned the env's landing_bonus
+    slide_reward: float = 0.0  # total of the env's slide-zone reward
+    zone_slip_deg: float | None = None  # mean |slip angle| over the steps in slide zones (None: none)
     # Wall-clock measurements, left out of comparisons: equal results mean equal episodes.
     real_s: float = field(default=0.0, compare=False)
     timing_anomalies: int = field(default=0, compare=False)
@@ -75,17 +77,22 @@ def run_episode(
         actions=tuple(actions),
         seed=seed,
         landing_bonus=bool(info["landing_bonus"]),
+        slide_reward=float(info["slide_reward_total"]),
+        zone_slip_deg=info["zone_slip_deg"],
         real_s=time.perf_counter() - t0,
         timing_anomalies=env.timing_anomalies - anomalies,
     )
 
 
-def random_actions(n: int, seed: int) -> list[int]:
-    """Sticky random actions, biased toward accelerating so the car goes somewhere."""
+def random_actions(n: int, seed: int, actions: ActionSet = BINARY) -> list[int]:
+    """Sticky random actions, biased toward accelerating so the car goes somewhere.
+
+    The steering level is uniform over the action set's levels (with binary
+    steering: left, straight, right)."""
     rng = np.random.default_rng(seed)
-    actions: list[int] = []
-    while len(actions) < n:
-        steer = rng.choice(["left", "straight", "right"])
+    out: list[int] = []
+    while len(out) < n:
+        steer = actions.steer_levels[rng.choice(len(actions.steer_levels))]
         throttle = rng.choice(["accelerate", "coast", "brake"], p=[0.75, 0.15, 0.10])
-        actions += [action_index(steer, throttle)] * int(rng.integers(1, 8))
-    return actions[:n]
+        out += [actions.index(steer, throttle)] * int(rng.integers(1, 8))
+    return out[:n]

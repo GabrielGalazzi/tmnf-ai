@@ -181,6 +181,20 @@ def test_runs_are_reproducible(tmp_path, centerline_path):
     assert np.array_equal(params_a, params_b)
 
 
+def test_training_with_analog_steering(tmp_path, centerline_path):
+    with FakeGame() as game:
+        path = write_configs(tmp_path, centerline_path, game.port, env={"analog_steer_step": 0.1}, total_steps=128)
+        cfg = PPOConfig.from_yaml(path)
+        env_cfg = cfg.env_config()
+        state = start_run(cfg, env_cfg, tmp_path / "run")
+        assert (state.spec.obs_size, state.spec.n_actions) == (45 - 9 + 4, 63)
+        with SerialCollector(env_cfg, [game.port], state.spec) as collector:
+            train(cfg, tmp_path / "run", state, collector)
+        assert len(set(game.steer_commands)) > 5  # many steering levels tried
+    assert MLPPolicy.load(tmp_path / "run" / "policy.npz").spec.n_actions == 63
+    assert len(read_log(tmp_path / "run")) == 2
+
+
 def test_compare_runs_tool(tmp_path, centerline_path, monkeypatch, capsys):
     pytest.importorskip("matplotlib")
     with FakeGame() as game:

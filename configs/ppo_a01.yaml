@@ -27,8 +27,9 @@ ent_coef_final: 0.002
 ent_anneal_steps: 3000000
 seed: 0
 
-# 49 -> 256 -> 256 -> 9 actor (81k parameters, ten times the toy network; 49 inputs with the wall
-# rays); the critic has the same hidden layers. An update then takes ~0.5 s on 4 learner threads.
+# 52 -> 256 -> 256 -> 63 actor (96k parameters; 52 inputs with the wall rays, car dynamics and
+# analog steering, 63 analog steering actions); the critic has the same hidden layers. An update
+# takes ~0.5 s on 4 learner threads (measured with 57 -> 9).
 hidden: [256, 256]
 activation: tanh
 torch_threads: 4

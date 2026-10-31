@@ -70,8 +70,8 @@ def make_optimizer(cfg: ESConfig, theta: np.ndarray, seed: np.random.SeedSequenc
 
 def start_run(cfg: ESConfig, env_cfg: EnvConfig, run_dir: Path) -> TrainState:
     """Creates the run directory and the initial search distribution."""
-    obs_size = TMNFEnv(env_cfg).observation_space.shape[0]  # loads the center line, does not connect
-    spec = MLPSpec(obs_size, hidden=cfg.hidden, activation=cfg.activation)
+    env = TMNFEnv(env_cfg)  # loads the center line, does not connect
+    spec = MLPSpec(env.observation_space.shape[0], int(env.action_space.n), cfg.hidden, cfg.activation)
     init_seed, search_seed = np.random.SeedSequence(cfg.seed).spawn(2)
     theta = spec.init_params(np.random.default_rng(init_seed))
     run_dir.mkdir(parents=True, exist_ok=False)

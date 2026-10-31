@@ -132,7 +132,7 @@ Finish the Phase 0 checklist on the toy map first: its center line
 (`maps/toy90.npy`), the determinism check and the benchmark, which tells you
 how fast a generation will be.
 
-The policy is a small MLP (45 → 64 → 64 → 9, 7689 weights, tanh) in numpy.
+The policy is a small MLP (53 → 64 → 64 → 9, 8201 weights, tanh) in numpy.
 It takes the argmax of its outputs, so a policy plays the same way every time,
 and since the game is deterministic too, one episode per candidate gives an
 exact score. The score is the episode return. To keep the episodes from all
@@ -219,7 +219,7 @@ Step-by-step tutorial, including the comparison with your ES run:
 [how-to-run-phase-2.md](how-to-run-phase-2.md).
 
 Same env config, observations, actions, reward and network as Phase 1, so
-the comparison is fair: the actor is the 45 → 64 → 64 → 9 MLP, and with the
+the comparison is fair: the actor is the 53 → 64 → 64 → 9 MLP, and with the
 same seed it starts from the same weights as an ES run. A critic with the
 same hidden layers estimates values. Each iteration every game instance plays
 512 steps of the stochastic policy (actions sampled from the softmax), the
@@ -268,8 +268,13 @@ print(info["reason"], info["finish_time_ms"])
 ```
 
 - Actions: `Discrete(9)`, {left, straight, right} × {accelerate, coast, brake}.
+  With `analog_steer_step` (e.g. 0.1, on in `configs/a01.yaml`) the steering
+  goes through the analog input instead, from full left to full right in that
+  step: 21 levels × 3 = `Discrete(63)` (`env.actions` describes the set).
 - Observation: see the table in [tmnf_rl/env/observation.py](tmnf_rl/env/observation.py)
-  (45 values with the default 10 lookahead points).
+  (45 values with the default 10 lookahead points; `include_car_dynamics` adds
+  8: tilt, angular velocity, gear, turning rate; `walls` adds 4 rays; analog
+  steering replaces the 9-value previous-action one-hot with 4 values).
 - Reward: `0.1` per metre of center-line progress, `-0.01` per step, a finish
   bonus that grows with time to spare. Sliding is not penalized.
 - Episodes end on finish, off track (more than 20 m from the line), no

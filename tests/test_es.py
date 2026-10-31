@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from tmnf_rl.env import N_ACTIONS, action_index
+from tmnf_rl.env.actions import ActionSet
 from tmnf_rl.es import ESConfig, MLPPolicy, MLPSpec, OpenAIES, SepCMAES, centered_ranks
 from tmnf_rl.es.trainer import adapt_sigma, episode_seed, same_actions_fraction
 from tmnf_rl.eval import EpisodeResult, tmi_input_script
@@ -149,3 +150,25 @@ def test_tmi_input_script():
         "0.20-0.25 press down",
     ]
     assert tmi_input_script([up], step_ms=50, offset_ms=-10) == "0.00-0.04 press up\n"
+    # first_steer_noise: the first step steers through the analog input, the second sets it back
+    assert tmi_input_script([left_up, left_up, up], step_ms=50, first_steer_offset=3).splitlines() == [
+        "0.00-0.15 press up",
+        "0.00 steer -65533",
+        "0.05-0.10 press left",
+        "0.05 steer 0",
+    ]
+
+
+def test_tmi_input_script_with_analog_steering():
+    actions = ActionSet.analog_steps(0.1)
+    seq = [actions.index(s, t) for s, t in
+           [(0.0, "accelerate"), (-0.3, "accelerate"), (-0.3, "accelerate"), (1.0, "coast"), (0.0, "brake")]]
+    assert tmi_input_script(seq, step_ms=50, action_set=actions).splitlines() == [
+        "0.00-0.15 press up",
+        "0.05 steer -19661",
+        "0.15 steer 65536",
+        "0.20-0.25 press down",
+        "0.20 steer 0",
+    ]
+    noisy = tmi_input_script(seq, step_ms=50, action_set=actions, first_steer_offset=-4)
+    assert noisy.splitlines()[1:3] == ["0.00 steer -4", "0.05 steer -19661"]

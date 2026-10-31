@@ -23,6 +23,13 @@ include_progress: true
 #   python -m tmnf_rl.tools.build_walls Example_replay.gbx --centerline maps/A01-Race-ground.npy --plot maps/A01-Race-walls.png
 walls: maps/A01-Race-walls.npz
 ray_max_m: 50.0
+# Tilt (pitch and roll), angular velocity on all three axes, gear and turning rate: 49 -> 57 inputs.
+include_car_dynamics: true
+# Analog steering, full left to full right in steps of 10% of full lock: 21 levels x {accelerate,
+# coast, brake} = 63 actions. The WR ghost steers analog: a steady 81-89% through the first slide
+# zone and 68-75% through the second, which the left/right keys (0 or 100% per 50 ms) cannot hold.
+# The previous action in the observation becomes steering + throttle one-hot: 57 -> 52 inputs.
+analog_steer_step: 0.1
 
 center_distance_penalty: 0.05  # per step at max_center_distance_m from the line (see toy90.yaml)
 refund_stall_penalties: true
@@ -33,19 +40,24 @@ first_steer_noise: 0.00009     # +-0.009% of full lock on the first step's steer
 # (on top of the progress reward), and no center-distance penalty.
 final_jump_from_m: 1669.5
 final_jump_reward_per_m: 0.1
-# Crossing the finish within 0.2 s of touching down from a flight of 1 s or more that took off
+# Crossing the finish within 0.1 s of touching down from a flight of 1 s or more that took off
 # in the final jump (or still in the air): the WR ghost lands about 0.1 s before the line.
+# Touchdown is seen at the next 50 ms control tick, so it may have been up to 0.15 s before.
 # 50 is five times the finish bonus and about a quarter of a whole lap's progress reward.
 landing_bonus: 50.0
-landing_window_ms: 200
+landing_window_ms: 100
 landing_min_air_ms: 1000
 
 # Slide zones: the two long left-hand corners the user circled, where the WR ghost speedslides
-# (385 -> 430 and 453 -> 520 km/h). Every km/h gained while a wheel slides, above the fastest the
-# car has been in that corner, earns 0.1; the center-distance penalty still applies there.
+# (385 -> 430 and 453 -> 520 km/h). Every km/h gained there above the fastest the car has been
+# this episode earns 0.1 times |slip angle| / 3 degrees (at most 1): the WR ghost holds
+# 2.4-3.2 degrees of slip through both corners, under 0.4 on the straights. The game's per-wheel
+# sliding flag is not used: 3.45 M steps of ppo_a01-20261031-101008 never learned to drift with
+# it. The center-distance penalty still applies there.
 slide_zones_m:
   - [680, 950]     # blocks (25, 3, 21) -> (31, 3, 16): heading +7 -> -90 degrees
   - [1090, 1500]   # blocks (31, 3, 12) -> (21, 3, 5): heading -89 -> -185 degrees, down to the straight before the ramp
 slide_reward_per_kmh: 0.1
+slide_full_slip_deg: 3.0
 
 autologin: "1"                 # skips TMInterface's "Stay offline" notice (see toy90.yaml)

@@ -10,7 +10,6 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .actions import action_index
 from .observation import ObservationBuilder
 
 
@@ -50,4 +49,4 @@ class PursuitController:
             throttle = "coast"
         else:
             throttle = "accelerate"
-        return action_index(steer, throttle)
+        return self.builder.actions.index(steer, throttle)  # full lock with analog steering too

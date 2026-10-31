@@ -2,7 +2,8 @@
 
 Run it with the game in a race on a map that starts with a straight (or pass
 --map). It restarts the race, drives straight for 2 s, steers left briefly,
-then rewinds and replays the straight to check determinism.
+then rewinds and replays the straight to check determinism, and finally steers
+right through the analog input (for analog_steer_step).
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import numpy as np
 from tmnf_rl.env.actions import ACTIONS, action_index
 from tmnf_rl.env.client import TMIClient
 from tmnf_rl.env.geometry import heading_2d, left_of, rotation_check, world_to_local
-from tmnf_rl.env.protocol import DEFAULT_PORT
+from tmnf_rl.env.protocol import DEFAULT_PORT, STEER_FULL
 from tmnf_rl.env.state import WHEEL_NAMES, CarState
 
 from . import setup_logging
@@ -75,10 +76,10 @@ def main() -> None:
     print(f"\nstart state ({len(start_bytes)} bytes):")
     describe(start)
 
-    def drive(action: int, steps: int) -> list[CarState]:
+    def drive(action: int, steps: int, steer: int | None = None) -> list[CarState]:
         states = []
         for _ in range(steps):
-            client.act(*ACTIONS[action])
+            client.act(*ACTIONS[action], steer=steer)
             states.append(client.wait_step())
         return states
 
@@ -112,6 +113,7 @@ def main() -> None:
     turn = float(heading_2d(run2[-1].rotation) @ left_of(h0))
     check("the Left key turns the car toward geometry's 'left'", turn > 0, f"lateral heading change {turn:+.3f}",
           "flip WORLD_IS_RIGHT_HANDED in tmnf_rl/env/geometry.py")
+    print(f"  the game's InputSteer with the Left key held: {run2[-1].input_steer:+.3f}")
 
     print("\n3. rewinding to the start")
     ok = client.rewind(start_bytes)
@@ -127,6 +129,16 @@ def main() -> None:
     rot_equal = all(np.array_equal(a.rotation, b.rotation) for a, b in zip(run1, run3))
     check("the replay is bit-identical", np.array_equal(pos1, pos3) and rot_equal,
           f"max position difference {np.abs(pos1 - pos3).max():.2e} m")
+
+    print(f"\n5. steering half right through the analog input (+{STEER_FULL // 2}) for 0.5 s, keys released")
+    h0 = heading_2d(run3[-1].rotation)
+    run5 = drive(straight, 500 // args.step_ms, steer=STEER_FULL // 2)
+    client.set_steer(0)
+    turn = float(heading_2d(run5[-1].rotation) @ left_of(h0))
+    check("a positive analog steer turns the car right", turn < -0.01, f"lateral heading change {turn:+.3f}",
+          "analog steering is ignored" if abs(turn) <= 0.01 else
+          "TMInterface's analog steering is mirrored: negate ActionSet.steer_units in tmnf_rl/env/actions.py")
+    print(f"  the game's InputSteer at +{STEER_FULL // 2}: {run5[-1].input_steer:+.3f}")
 
     print(f"\nreal time per {args.step_ms} ms control step at game speed {args.speed:g}: {real_ms:.2f} ms")
     print("all checks passed" if failures == 0 else f"{failures} check(s) failed")

@@ -84,8 +84,8 @@ def make_optimizer(cfg: PPOConfig, agent: ActorCritic) -> torch.optim.Optimizer:
 
 def start_run(cfg: PPOConfig, env_cfg: EnvConfig, run_dir: Path) -> TrainState:
     """Creates the run directory and the initial networks."""
-    obs_size = TMNFEnv(env_cfg).observation_space.shape[0]  # loads the center line, does not connect
-    spec = MLPSpec(obs_size, hidden=cfg.hidden, activation=cfg.activation)
+    env = TMNFEnv(env_cfg)  # loads the center line, does not connect
+    spec = MLPSpec(env.observation_space.shape[0], int(env.action_space.n), cfg.hidden, cfg.activation)
     agent = ActorCritic.initial(spec, cfg.seed)
     run_dir.mkdir(parents=True, exist_ok=False)
     save_configs(run_dir, cfg, env_cfg)
@@ -343,6 +343,11 @@ def _end_counts(episodes: list[EpisodeResult]) -> dict[str, int]:
     return counts
 
 
+def _zone_slips(episodes: list[EpisodeResult]) -> list[float]:
+    """Mean |slip angle| in the slide zones, of the episodes that reached one."""
+    return [r.zone_slip_deg for r in episodes if r.zone_slip_deg is not None]
+
+
 def _log_row(
     state: TrainState,
     episodes: list[EpisodeResult],
@@ -357,6 +362,7 @@ def _log_row(
     eval_laps = [r.finish_time_ms for r in evals if r.finished]
     steps = batch_size + sum(r.steps for r in evals)
     ends = _end_counts(episodes)
+    slips = _zone_slips(episodes)
     return {
         "iteration": state.iteration,
         "train_steps": state.train_steps,
@@ -374,6 +380,9 @@ def _log_row(
         **{f"ends_{reason}": ends[reason] for reason in END_REASONS if reason != "finished"},
         "end_progress_mean": round(float(np.mean([r.progress for r in episodes])), 4) if episodes else "",
         "landing_bonuses": sum(r.landing_bonus for r in [*episodes, *evals]),  # training and greedy
+        # Slide zones (training episodes): reward earned there, and mean |slip angle| in them
+        "slide_reward_mean": round(float(np.mean([r.slide_reward for r in episodes])), 4) if episodes else "",
+        "zone_slip_deg": round(float(np.mean(slips)), 3) if slips else "",
         "eval_runs": len(evals),
         "eval_return": round(float(np.mean([r.total_reward for r in evals])), 4) if evals else "",
         "eval_finished": sum(r.finished for r in evals) if evals else "",
@@ -409,6 +418,9 @@ def _progress_line(
     bonuses = sum(r.landing_bonus for r in [*episodes, *evals])
     if bonuses:
         parts.append(f"landing bonus {bonuses}")
+    slips = _zone_slips(episodes)
+    if slips:
+        parts.append(f"slide {np.mean([r.slide_reward for r in episodes]):.2f} (slip {np.mean(slips):.1f} deg)")
     if evals:
         laps = [r.finish_time_ms for r in evals if r.finished]
         lap = f", {min(laps) / 1000:.2f} s" if laps else f", {evals[0].summary()}"

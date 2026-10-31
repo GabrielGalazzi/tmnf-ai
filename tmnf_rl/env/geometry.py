@@ -62,6 +62,13 @@ def heading_2d(rotation: np.ndarray) -> np.ndarray:
     return normalize(h)
 
 
+def slip_angle_deg(rotation: np.ndarray, velocity: np.ndarray) -> float:
+    """Angle between the car's nose and its direction of travel in the car's horizontal plane,
+    degrees, + = moving toward the car's left. 0 at a standstill."""
+    left, _, forward = world_to_local(rotation, velocity)
+    return float(np.degrees(np.arctan2(left, forward)))
+
+
 def to_car_2d(points_xz: np.ndarray, origin_xz: np.ndarray, heading: np.ndarray) -> np.ndarray:
     """Expresses world (x, z) points as (forward, left) metres relative to the car."""
     d = np.asarray(points_xz) - origin_xz

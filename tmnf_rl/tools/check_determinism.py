@@ -15,7 +15,7 @@ import argparse
 
 import numpy as np
 
-from tmnf_rl.env import ACTION_NAMES, EnvConfig, TMNFEnv
+from tmnf_rl.env import EnvConfig, TMNFEnv
 from tmnf_rl.eval.rollout import random_actions
 
 from . import setup_logging
@@ -59,8 +59,8 @@ def main() -> None:
     def offset() -> str:
         return f" (steer offset {env.first_steer_offset:+d})" if args.noise else ""
 
-    actions = random_actions(args.steps, args.seed)
-    print(f"{len(actions)} actions, e.g. {[ACTION_NAMES[a] for a in actions[:4]]}")
+    actions = random_actions(args.steps, args.seed, env.actions)
+    print(f"{len(actions)} actions, e.g. {[env.actions.names[a] for a in actions[:4]]}")
     reference = rollout(env, actions, seed=1)
     reference_offset = env.first_steer_offset
     print(f"run 1{offset()}: {len(reference)} steps, final position {np.round(reference[-1, 1:4], 3)}")

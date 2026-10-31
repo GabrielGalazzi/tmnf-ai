@@ -6,6 +6,7 @@ from pathlib import Path
 
 import yaml
 
+from .actions import ActionSet
 from .protocol import DEFAULT_PORT, STEER_FULL
 
 
@@ -35,6 +36,10 @@ class EnvConfig:
     # outward, giving the distance to the nearest wall up to ray_max_m. None = no rays.
     walls: str | None = None
     ray_max_m: float = 50.0
+    # Adds 8 values the plugin already sends: tilt (world up in the car frame, i.e. pitch and roll),
+    # angular velocity in the car frame, gear and the game's TurningRate. Off by default so that
+    # older run directories keep their observation size.
+    include_car_dynamics: bool = False
 
     # Reward
     progress_reward_per_m: float = 0.1
@@ -46,6 +51,8 @@ class EnvConfig:
     center_distance_penalty: float = 0.0
     # On a no_progress ending, give back the per-step penalties of the stalled steps, so that
     # crashing and stopping costs no more than leaving the track (which ends the episode at once).
+    # Not for a car that never made progress: refunded, reversing out of the start scored exactly
+    # 0, more than creeping forward, and PPO learned to do just that (ppo_a01-20261031-113056).
     refund_stall_penalties: bool = False
     # Final jump: from this progress (metres along the line) on, an airborne car earns, instead of
     # the center-distance penalty, final_jump_reward_per_m per metre it moves toward the end of the
@@ -64,6 +71,19 @@ class EnvConfig:
     # terms (center-distance penalty included) are unchanged there.
     slide_zones_m: tuple[tuple[float, float], ...] = ()
     slide_reward_per_kmh: float = 0.1
+    # Slip mode (None = the wheel-flag mode above). A zone step then pays slide_reward_per_kmh per
+    # km/h gained times min(1, |slip angle| / slide_full_slip_deg), with no wheel flag needed, so
+    # half the full slip earns half. The slip angle is between the car's nose and its direction of
+    # travel; the A01 WR ghost holds 2.4-3.2 degrees through both zones (under 0.4 on straights).
+    # The gain is counted above the fastest the car has been this episode, so braking before a
+    # zone and speeding back up in it earns nothing either.
+    slide_full_slip_deg: float | None = None
+
+    # Actions: None = steer with the left/right keys (9 actions). A step (e.g. 0.1) steers through
+    # the analog input instead, at every multiple of the step from full left to full right (0.1:
+    # 21 levels, 63 actions); the observation's previous action then becomes the steering fraction
+    # plus a throttle one-hot (4 values instead of a one-hot of all actions).
+    analog_steer_step: float | None = None
 
     # Exploration: the first step's steering gets a random analog offset of up to this fraction of
     # full lock either way (TMInterface's steering resolution is 1/65536), drawn on every reset.
@@ -95,6 +115,13 @@ class EnvConfig:
         for zone in self.slide_zones_m:
             if len(zone) != 2 or not zone[0] < zone[1]:
                 raise ValueError(f"slide_zones_m: expected [from_m, to_m] pairs with from_m < to_m, got {list(zone)}")
+        if self.slide_full_slip_deg is not None and self.slide_full_slip_deg <= 0:
+            raise ValueError(f"slide_full_slip_deg must be positive, got {self.slide_full_slip_deg}")
+        ActionSet.for_step(self.analog_steer_step)  # raises on a step that does not divide 1
+
+    @property
+    def actions(self) -> ActionSet:
+        return ActionSet.for_step(self.analog_steer_step)
 
     @classmethod
     def from_yaml(cls, path: str | Path, **overrides) -> EnvConfig:

@@ -93,6 +93,7 @@ void DropClient()
         sim.SetInputState(InputType::Right, 0);
         sim.SetInputState(InputType::Up, 0);
         sim.SetInputState(InputType::Down, 0);
+        sim.SetInputState(InputType::Steer, 0);
     }
     sim.SetSpeed(1.0f);
     log("TMRL Bridge: client disconnected");

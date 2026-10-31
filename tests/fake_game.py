@@ -65,6 +65,7 @@ class FakeGame:
         self.steer_commands: list[int] = []
         self.airborne = False  # set by tests: no wheel touches the ground (the car itself stays on the track)
         self.sliding = False  # set by tests: every wheel slides (the physics stay the same)
+        self.slip_deg = 0.0  # set by tests: the reported velocity points this far left of the nose (same physics)
         self._restart()
         self.race_time = start_race_time
 
@@ -115,7 +116,8 @@ class FakeGame:
     def _state(self) -> CarState:
         c, s = math.cos(self.psi), math.sin(self.psi)
         rotation = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
-        linear = np.array([s * self.v, 0.0, c * self.v])
+        travel = self.psi + math.radians(self.slip_deg)
+        linear = np.array([math.sin(travel) * self.v, 0.0, math.cos(travel) * self.v])
         return CarState(
             race_time=self.race_time if self.in_race else 0,
             tick_time=self.race_time if self.in_race else 0,
@@ -134,7 +136,8 @@ class FakeGame:
             angular_speed=np.array([0.0, self.yaw_rate, 0.0]),
             local_speed=rotation.T @ linear,
             rpm=0.0,
-            input_steer=float(self.inputs[0]) - float(self.inputs[1]),
+            input_steer=float(self.inputs[0]) - float(self.inputs[1]) if self.inputs[0] or self.inputs[1]
+            else -self.analog_steer / STEER_FULL,
             input_gas=float(self.inputs[2]),
             input_brake=float(self.inputs[3]),
             turning_rate=0.0,

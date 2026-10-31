@@ -59,6 +59,65 @@ both combined, from toy maps up to A01). User-facing setup and commands are in
   [256, 256], `torch_threads: 4`; 49 observations). The user runs other
   Claude sessions on this repo at the same time: re-read files before
   editing.
+- 2026-10-31, offline only: car dynamics in the observation
+  (`include_car_dynamics`, on in toy90.yaml and a01.yaml; toy90 45 → 53,
+  A01 49 → 57). The user asked for every value of a screenshot of another
+  project's observation panel (velocity, rotation, angular velocity xyz,
+  gear, turning rate, wheel contact/sliding) not yet observed; all were
+  already in the state block, so no protocol change. Absolute yaw was left
+  out (heading vs. track already covers it, and a world heading invites map
+  memorization). Old run dirs keep 45/49 via their saved env_config.yaml.
+- **Second live PPO run on A01** (`runs/ppo_a01-20261031-101008`, 49
+  inputs, still running at 3.45 M steps when checked 2026-10-31 11:05):
+  first training finish at 58k steps; from ~1.8 M steps every episode
+  finishes, lap 24.5-24.6 s (author 24.54, WR 23.77), return ~283, entropy
+  ~0.4 of ln 9 = 2.2; 6 landing bonuses in total. The user saw it never
+  drift. In response (2026-10-31, offline tests only): `landing_window_ms`
+  200 → 100 (user's request) and the slip-angle slide mode
+  (`slide_full_slip_deg: 3.0`, see Slide zones).
+- **Third live PPO run on A01** (`runs/ppo_a01-20261031-113056`, 57 inputs,
+  slip mode, started 11:30): the user saw the car "going backwards non
+  stop". From iteration 11 (~34k steps) every training and greedy episode
+  returned exactly 0.0000, `no_progress` at progress 0; the earlier A01
+  runs were already driving by iteration 6-8. Cause: the line has nothing
+  behind the start (projection clamps at s = 0), so reversing out of the
+  start lost no progress, and `refund_stall_penalties` refunded the whole
+  episode, so never moving scored exactly 0 while creeping forward scored
+  slightly below (time penalty, break-even at 2 m/s). Not caused by the slip
+  mode (no zone reached) or the new inputs as such (they only changed the
+  initial weights; the trap existed before). Fix (2026-10-31): no refund
+  unless the episode made progress at least once, so never moving scores
+  -0.41 and random creeping (~-0.03) beats it. Needs a fresh run.
+- **Fourth live PPO run on A01** (`runs/ppo_a01-20261031-114029`, 6
+  instances, ~900 steps/s, the fix above): at 1.32 M steps (13%), all
+  training episodes finish, but laps have been flat at 24.6-24.9 s since
+  ~300 k steps (best greedy 24.59 s at 537 k), zone slip 0.22-0.23 deg
+  (WR 2.4-3.2), slide reward ~0.8 per episode (a WR-like slide pays ~11:
+  0.1 x 111 km/h), entropy 0.58 and falling. No speedslide. Likely cause:
+  the WR drives with **analog steering** (decoded from its inputs,
+  2026-10-31, scratch script): in zone 1, full lock for ~1 s, then a steady
+  0.81-0.89; in zone 2, full lock for 0.15 s, then 0.68-0.75 for 2.5 s;
+  never 0 in either zone. Our actions are only 0 or full lock per 50 ms.
+  It holds Accelerate the whole lap except 7.78-7.88 s, and brakes three
+  times (12.34 s for 10 ms, 15.21 s for 10 ms, 19.61 s for 80 ms); our
+  shortest press is 50 ms. Sign: across the lap, positive replay steer goes
+  with turning left in geometry.py's frame (84.6% of |steer| > 0.3 samples),
+  while the env assumes TMI steer +65536 = right (first_steer_noise). So
+  either the replay stores steer negated or one convention is wrong. Check
+  it live before using analog steering actions (probe check 5, below).
+- **Analog steering** (user's request, 2026-10-31, "from 0 to 100 in
+  increments of 10%"; offline tests only): `analog_steer_step: 0.1`, on in
+  a01.yaml: 21 levels from -1 to +1 × 3 throttles = `Discrete(63)`,
+  A01 57 → 52 inputs (the previous action becomes steering + throttle
+  one-hot), actor 52→256→256→63 (95,551 parameters). Needs a fresh run.
+  On the fake track PPO (2 instances, defaults) finished stably after 41k
+  steps vs 20k with keys, best lap 8.41 vs 8.69 s. Before the first live run:
+  `install_plugin` (DropClient now zeroes the analog steer) **while no
+  training runs** (auto-reload), then `probe`, whose new step 5 steers
+  +32768 with keys released and checks the car turns right (and prints the
+  game's InputSteer for the Left key and for +32768). Training does not
+  depend on the sign (symmetric levels); the baseline, exported scripts and
+  noise direction do.
 - The toy map exists: `My Challenges/90 degree test track.Challenge.Gbx`
   (`configs/toy90.yaml` points at it), uid `9XFJxMqIoqfG8uevts0xceXHJS6`,
   author Galazzi. Medals: author 5.95 s, gold 7.00, silver 8.00, bronze 9.00.
@@ -110,8 +169,8 @@ both combined, from toy maps up to A01). User-facing setup and commands are in
     2 s of stall penalties (-0.4). Added `center_distance_penalty` (0.05 per
     step at max_center_distance_m, linear) and `refund_stall_penalties` (a
     no_progress ending gives back the per-step penalties since the last
-    progress), both on in toy90.yaml and a01.yaml. A car that never moves now
-    scores 0.00, not -0.41.
+    progress), both on in toy90.yaml and a01.yaml. A car that never moves
+    scored 0.00, not -0.41, until 2026-10-31 (see the third A01 PPO run).
   - Exploration: OpenAI-ES mutates every weight of every candidate
     (Gaussian, sigma 0.02), but Adam (lr 0.01 = half a sigma per weight per
     generation) grew the logit margins until no sigma = 0.02 perturbation
@@ -234,7 +293,18 @@ plugin plus a socket client, modeled on Linesight's `Python_Link.as`.
 - `tmnf_env.py`: `TMNFEnv` (Gymnasium), `make_env`, `make_vec_env`
   (AsyncVectorEnv, one game instance per port).
 - Actions: `Discrete(9)` = {left, straight, right} × {accelerate, coast, brake}
-  (`actions.py`; `NO_OP` = straight+coast). With `first_steer_noise`, the
+  (`actions.py`; `NO_OP` = straight+coast). With `analog_steer_step` (None =
+  keys) `EnvConfig.actions` / `env.actions` is an `ActionSet` of steering
+  fractions -1 (full left, TMI's sign) ... +1 in that step × throttles,
+  index = level × 3 + throttle (`index(steer, throttle)` takes a name or a
+  fraction, nearest level; `steer_units`, `inputs`, `names`, `no_op`,
+  `features`). Every step then sends `act(False, False, gas, brake,
+  steer=units)`. The module constants (`ACTIONS`, `N_ACTIONS`, `NO_OP`,
+  `action_index`) stay the binary set. Trainers size the network from
+  `env.action_space.n`; `random_actions`, `tmi_input_script` (`<t> steer
+  <units>` lines; now also writes the first-step noise offset, for both
+  modes) and `PursuitController` (via `builder.actions`, full lock) take the
+  set. With `first_steer_noise`, the
   first step of an episode steers through the analog input instead (binary
   left/right released): 0 or full lock ±65536, plus an integer offset drawn
   at reset from `env.np_random` in ±floor(noise × 65536), pointing inward at
@@ -243,21 +313,31 @@ plugin plus a socket client, modeled on Linesight's `Python_Link.as`.
   is chosen to work if the last input changed wins), and whether ±5 units
   for 50 ms from a standstill changes the run at all
   (`check_determinism --noise` tells). `env.first_steer_offset` holds the
-  draw; `reset(seed=...)` reproduces it. Known gap: the plugin's
-  `DropClient()` releases only the binary inputs, so a client lost between
-  the first and second step leaves the analog input set for a later session
-  with the noise off (not fixed, to avoid reloading the plugin in running
-  games; one `sim.SetInputState(InputType::Steer, 0)` line would do it).
+  draw; `reset(seed=...)` reproduces it. With analog steering the offset is
+  added to the first step's level (inward past full lock) and later steps
+  just send their level. `DropClient()` in `plugin/TMRLBridge.as` now also
+  zeroes the analog steer (2026-10-31; not installed until `install_plugin`
+  runs, see the status above); before that, a lost client left it set.
 - Observation (`observation.py`, 45 dims by default): wheel contact ×4, wheel
   sliding ×4, sin/cos of heading vs. track, local velocity (fwd, left, up)/100,
   yaw rate/π, signed center offset, 10 lookahead points (fwd, left)/max
-  distance, previous action one-hot, progress fraction (Phase 1 only:
+  distance, previous action one-hot (with analog steering: its steering
+  fraction and a throttle one-hot, 4 values), progress fraction (Phase 1 only:
   `include_progress`). Clipped to ±5.
+- With `include_car_dynamics` (default off) 8 more after `yaw_rate`: `tilt`
+  = world up in the car frame (fwd, left, up), i.e. sin pitch, roll, and
+  (0, 0, 1) when level; `angular_velocity` = `angular_speed` in the car frame
+  (fwd, left, up)/π (its up component duplicates `yaw_rate` on level ground);
+  `gear` = `CarEngine.Gear`/5; `turning_rate` = `SceneVehicleCar.TurningRate`
+  as sent. Both frame conversions rely on `ROTATION_COLUMNS_ARE_AXES`.
+  Unverified live: the gear range (reverse, standstill) and TurningRate's
+  range and sign.
 - Reward: 0.1/m of center-line progress, −0.01/step, finish bonus 10 +
   0.5/s left before `max_episode_ms`; optionally −`center_distance_penalty`
   × min(1, distance / `max_center_distance_m`) per step, and with
   `refund_stall_penalties` a no_progress ending adds back the per-step
-  penalties since the last best-progress update. Both default off in
+  penalties since the last best-progress update, if there was one (a car
+  that never progressed keeps them: -0.41). Both default off in
   `EnvConfig` (old run dirs resume unchanged), on in the configs. Under
   centered ranks only the order of returns matters, so constant shifts
   (e.g. a crash penalty) change nothing; a per-step wall-contact penalty was
@@ -269,7 +349,7 @@ plugin plus a socket client, modeled on Linesight's `Python_Link.as`.
   airborne car gets `final_jump_reward_per_m` × (velocity · unit vector to
   the line's last point) × step seconds (signed) and no center-distance
   penalty; elsewhere airborne steps keep the penalty. `landing_bonus` (A01:
-  50) on finishing ≤ `landing_window_ms` (200) after the first ground tick
+  50) on finishing ≤ `landing_window_ms` (A01: 100) after the first ground tick
   ending a flight of ≥ `landing_min_air_ms` (1000; added against a hop just
   before the line) that took off at ≥ `final_jump_from_m`, or while still in
   such a flight; `info["landing_bonus"]`, `EpisodeResult.landing_bonus`.
@@ -285,6 +365,24 @@ plugin plus a socket client, modeled on Linesight's `Python_Link.as`.
   center-distance penalty is unchanged there (user's request).
   `info["sliding"]`, `info["slide_reward"]`. Unverified live: what TMNF's
   IsSliding reports during a speedslide.
+- Slip mode (`slide_full_slip_deg`, A01: 3.0; None = the wheel-flag mode
+  above, unchanged): the zone reward is `slide_reward_per_kmh` × km/h above
+  the **episode's** top speed so far (closes braking before a zone and
+  regaining in it, which the per-zone ratchet still pays) × min(1, |slip| /
+  `slide_full_slip_deg`); no wheel flag. Slip = `geometry.slip_angle_deg`,
+  atan2(left, forward) of the velocity in the car frame (+ = moving toward
+  the car's left). Measured on the WR ghost (2026-10-31, scratch script;
+  replay.py does not decode orientation): steady 2.4-3.2° through both
+  zones while accelerating, <0.4° (median 0.08°) on the straights, 1-3.4°
+  at the descent's crest turn; in the air it drifts to 16° (meaningless).
+  Ghost rotation decode that fits: half-angle a = u16/65535·π, heading
+  h = i16/32767·π, pitch p = i16/32767·π/2, axis = (sin p, cos p sin h,
+  cos p cos h) (world x, y, z), q = (axis sin a, cos a), forward = q·(0,0,1).
+  Unknown: what slip the trained policy has (now logged). Possible hack:
+  weaving makes slip of alternating sign; watch replays.
+  `info["slip_deg"]`, `info["slide_reward_total"]`, `info["zone_slip_deg"]`
+  (mean |slip| over zone steps, None before any), copied into
+  `EpisodeResult.slide_reward` / `.zone_slip_deg`.
 - Ends: finished, off track (3D distance to line > `max_center_distance_m`;
   with `off_track_while_airborne: false` only once a wheel is down), no
   progress ≥1 m for `no_progress_ms`, not in race; time limit → truncated.
@@ -417,8 +515,10 @@ plugin plus a socket client, modeled on Linesight's `Python_Link.as`.
   (busy-waiting) during the update, so its time adds to every iteration.
   `log.csv` also counts how training episodes ended (`ends_off_track`,
   `ends_no_progress`, `ends_left_race`, `ends_time_limit`; finishes are
-  `finished`), `end_progress_mean`, and `landing_bonuses` (training + greedy);
-  the console line shows the non-finish reasons in brackets.
+  `finished`), `end_progress_mean`, `landing_bonuses` (training + greedy),
+  `slide_reward_mean` and `zone_slip_deg` (training episodes);
+  the console line shows the non-finish reasons in brackets and
+  `slide R (slip S deg)` once an episode reached a slide zone.
 - `config.py`: `PPOConfig` (same YAML conventions as ESConfig);
   `entropy_coef(train_steps)` anneals linearly from `ent_coef` to
   `ent_coef_final` over `ent_anneal_steps` (0 = constant).
@@ -501,6 +601,15 @@ center line; reports line points off the floor and closest approaches per
   trajectory is cut at the finish time.
 - Skippable chunks (id, "PIKS", size, payload): 0x03092005 race time,
   0x03092008 respawns, 0x0309200B checkpoints (count, then (time, ?) pairs).
+- Inputs: chunk 0x03092019 (not decoded by `replay.py`): u32 duration
+  (= race time), u32 0, u32 name count, names as new lookback strings
+  (0x40000000, length, text), u32 event count, u32 0, then per event
+  i32 time (race time + 100000 ms), u8 name index, u32 data. Example_replay's
+  names: `_FakeFinishLine`, `Steer` (analog: low 24 bits sign-extended,
+  -65536..65536; positive in left turns), `Brake`, `Accelerate` (data 1/0),
+  `_FakeIsRaceRunning`. 815 events, 804 of them Steer; `_FakeFinishLine`
+  at 23770 confirms the offset. The event stream is followed by a string
+  `TmForeverCompPatch.2.11.26(1.6)`.
 - The path between samples is a cubic Hermite spline with speed-scaled
   tangents; its arc length matches integrated speed within 0.02% on the example.
 - `Example_replay.gbx` (repo root, untracked): A01-Race, uid
@@ -544,7 +653,7 @@ center line; reports line points off the floor and closest approaches per
 
 ## Testing
 
-`python -m pytest`: 94 tests, ~23 s, no game needed (`test_ppo.py` and
+`python -m pytest`: 101 tests, ~28 s, no game needed (`test_ppo.py` and
 `test_ppo_training.py` import torch); `python -m pytest -m slow` adds an ES
 run and a PPO run that must learn to finish the fake track (~25 s and ~13 s).
 With the new reward, noise and boost all on, the ES run's center finishes from

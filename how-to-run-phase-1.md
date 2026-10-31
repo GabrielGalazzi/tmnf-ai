@@ -77,15 +77,18 @@ With the toy map loaded and a race running:
 python -m tmnf_rl.tools.probe
 ```
 
-The probe restarts the race and does four things: drives straight for 2 s,
-steers left for 0.5 s, rewinds to the start, and replays the straight. Every
-check should print `[PASS]`, ending with `all checks passed`.
+The probe restarts the race and does five things: drives straight for 2 s,
+steers left for 0.5 s, rewinds to the start, replays the straight, and then
+steers half right for 0.5 s through the analog input (the one
+`analog_steer_step` uses). Every check should print `[PASS]`, ending with
+`all checks passed`.
 
 | If this check fails | Do this |
 |---|---|
 | `rotation convention matches CurrentLocalSpeed` | Flip `ROTATION_COLUMNS_ARE_AXES` in [tmnf_rl/env/geometry.py](tmnf_rl/env/geometry.py) and rerun the probe. |
 | `the Left key turns the car toward geometry's 'left'` | Flip `WORLD_IS_RIGHT_HANDED` in the same file and rerun the probe. |
 | `the replay is bit-identical` | Stop here: ES assumes the game is deterministic. Note what the probe printed before going on. |
+| `a positive analog steer turns the car right` | If the hint says the steering is ignored, analog steering does not work: do not use `analog_steer_step`. If it says mirrored, training still works (the levels are symmetric), but negate `ActionSet.steer_units` in [tmnf_rl/env/actions.py](tmnf_rl/env/actions.py) so that the exported input scripts and the baseline steer the right way. |
 
 ## 4. Record the center line
 
@@ -258,7 +261,7 @@ It creates a run directory such as `runs/es_toy90-20261030-201500` and prints
 the setup:
 
 ```
-openai_es, population 48, 7689 parameters (45 -> 64 -> 64 -> 9), 4 game instance(s) on port(s) 8478 8479 8480 8481
+openai_es, population 48, 8201 parameters (53 -> 64 -> 64 -> 9), 4 game instance(s) on port(s) 8478 8479 8480 8481
 ```
 
 Before the first generation it checks that every instance plays the same
@@ -299,9 +302,10 @@ All candidates of a generation start with the same steering offset (step 5),
 so they are compared on equal terms. Each generation gets a new offset.
 
 **Reading the scores:**
-- A car that never moves scores 0.00: once it stops making progress, the
-  per-step penalties of the stall are given back (`refund_stall_penalties`).
-  So a crash that ends in a stop costs no more than leaving the track.
+- A car that never moves scores -0.41 (2 s of the 0.01 per-step cost).
+  Once a car that has made progress stops, the per-step penalties of the
+  stall are given back (`refund_stall_penalties`), so a crash that ends in
+  a stop costs no more than leaving the track.
 - Each step costs 0.01, plus up to 0.05 for distance from the center line
   (`center_distance_penalty`, the full 0.05 at 20 m off). Driving straight on
   at full throttle into the turn scores about 9: it gets 109 m down the line

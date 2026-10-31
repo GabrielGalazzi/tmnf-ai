@@ -1,8 +1,13 @@
+import dataclasses
+
 import numpy as np
 import pytest
 from gymnasium.utils.env_checker import check_env
 
-from tmnf_rl.env import EnvConfig, PursuitController, TMIClient, TMNFEnv, action_index
+from tmnf_rl.env import (
+    ACTION_NAMES, ACTIONS, N_ACTIONS, NO_OP, EnvConfig, PursuitController, TMIClient, TMNFEnv, action_index,
+)
+from tmnf_rl.env.actions import ActionSet, Inputs
 from tmnf_rl.env.state import STATE_STRUCT, CarState
 
 from .fake_game import FakeGame, fake_centerline
@@ -248,6 +253,53 @@ def test_slide_reward(centerline_path, tmp_path):
         EnvConfig(centerline=centerline_path, slide_zones_m=((950, 680),))
 
 
+def test_slide_reward_by_slip_angle(centerline_path):
+    accelerate, brake = action_index("straight", "accelerate"), action_index("straight", "brake")
+    actions = [accelerate] * 20 + [brake] * 6 + [accelerate] * 34
+
+    def slip(k):
+        return 1.5 if k < 45 else -6.0  # half of slide_full_slip_deg, then past it (to the right)
+
+    def episode(game, **overrides):
+        env = make(game, centerline_path, **overrides)
+        env.reset()
+        infos = []
+        for k, a in enumerate(actions):
+            game.slip_deg = slip(k)
+            _, _, terminated, _, info = env.step(a)
+            assert not terminated and info["slip_deg"] == pytest.approx(slip(k))
+            infos.append(info)
+        game.slip_deg = 0.0
+        env.close()
+        return infos
+
+    with FakeGame() as game:
+        plain = episode(game)
+        zone = (plain[22]["progress_m"], plain[55]["progress_m"])  # entered while braking
+        game.sliding = True
+        flagged = episode(game, slide_zones_m=(zone,))
+        game.sliding = False
+        slipped = episode(game, slide_zones_m=(zone,), slide_full_slip_deg=3.0)
+    speeds = [info["speed_kmh"] for info in plain]
+    tops = [max([0.0, *speeds[:k]]) for k in range(len(speeds))]  # fastest before each step
+
+    # wheel-flag mode: speed lost braking before the zone pays again when regained in it
+    assert any(info["slide_reward"] > 0 and speeds[k] <= tops[26] for k, info in enumerate(flagged))
+    # slip mode: only speed above the episode's top pays, times |slip| / 3 degrees (at most 1)
+    paid = [info["slide_reward"] for info in slipped]
+    in_zone = range(22, 55)
+    expected = [0.1 * max(0.0, v - tops[k]) * min(1.0, abs(slip(k)) / 3.0) if k in in_zone else 0.0
+                for k, v in enumerate(speeds)]
+    assert paid == pytest.approx(expected)
+    assert any(p > 0 for p in paid[:45]) and any(p > 0 for p in paid[45:])  # both slip factors used
+    assert slipped[-1]["slide_reward_total"] == pytest.approx(sum(paid))
+    assert slipped[-1]["zone_slip_deg"] == pytest.approx(np.mean([abs(slip(k)) for k in in_zone]))
+    assert plain[-1]["zone_slip_deg"] is None and plain[-1]["slide_reward_total"] == 0.0
+
+    with pytest.raises(ValueError, match="slide_full_slip_deg"):
+        EnvConfig(centerline=centerline_path, slide_full_slip_deg=0.0)
+
+
 def test_wall_rays_in_the_observation(centerline_path, tmp_path):
     from tmnf_rl.env.walls import WallMap
 
@@ -263,6 +315,35 @@ def test_wall_rays_in_the_observation(centerline_path, tmp_path):
         assert env.observation_space.shape == (49,) and env.observation_space.contains(obs)
         # at the start, facing +z: each wheel is 0.9 m from the middle, its ray 45 degrees outward
         assert obs[env.layout["rays"]] * 50 == pytest.approx([(10 - 0.9) * np.sqrt(2)] * 4, abs=0.5)
+        env.close()
+
+
+def test_car_dynamics_in_the_observation(centerline_path):
+    with FakeGame() as game:
+        env = make(game, centerline_path, include_car_dynamics=True)
+        obs, _ = env.reset()
+        L = env.layout
+        assert env.observation_space.shape == (53,) and env.observation_space.contains(obs)
+        assert obs[L["tilt"]] == pytest.approx([0, 0, 1])  # level: world up is the car's up
+        assert obs[L["gear"]] == pytest.approx([0.2])  # the fake game always reports gear 1
+        for _ in range(20):
+            obs, *_ = env.step(action_index("left", "accelerate"))
+        # on level ground the rotation is all yaw, as in yaw_rate
+        assert obs[L["angular_velocity"]] == pytest.approx([0, 0, obs[L["yaw_rate"]][0]], abs=1e-6)
+        assert obs[L["yaw_rate"]][0] > 0.1
+
+        # nose 30 degrees up, pitching up at 1 rad/s and rolling at 2 rad/s
+        a = np.radians(30)
+        rotation = np.array([[1, 0, 0], [0, np.cos(a), np.sin(a)], [0, -np.sin(a), np.cos(a)]])  # columns: left, up, forward
+        left_axis, forward_axis = rotation[:, 0], rotation[:, 2]
+        state = dataclasses.replace(
+            CarState.from_bytes(bytes(STATE_STRUCT.size)), in_race=True, rotation=rotation,
+            angular_speed=1.0 * left_axis + 2.0 * forward_axis, gear=3, turning_rate=-0.4,
+        )
+        obs = env.obs_builder.build(state, env.centerline.project(state.position), 0)
+        assert obs[L["tilt"]] == pytest.approx([0.5, 0, np.cos(a)], abs=1e-6)
+        assert obs[L["angular_velocity"]] == pytest.approx(np.array([2, 1, 0]) / np.pi, abs=1e-6)
+        assert obs[L["gear"]] == pytest.approx([0.6]) and obs[L["turning_rate"]] == pytest.approx([-0.4])
         env.close()
 
 
@@ -289,15 +370,21 @@ def test_center_distance_penalty(centerline_path):
 
 
 def test_stall_penalties_are_refunded(centerline_path):
+    coast, accelerate = action_index("straight", "coast"), action_index("straight", "accelerate")
     totals = {}
     with FakeGame() as game:
         for refund in (False, True):
             env = make(game, centerline_path, no_progress_ms=1000, refund_stall_penalties=refund)
-            totals[refund], info = run(env, lambda obs: action_index("straight", "coast"))  # never moves
+            totals["still", refund], info = run(env, lambda obs: coast)  # never moves
             assert info["reason"] == "no_progress"
+            steps = iter(range(10**6))
+            totals["moved", refund], info = run(env, lambda obs: accelerate if next(steps) < 10 else coast)
+            assert info["reason"] == "no_progress" and info["progress_m"] > 5
             env.close()
-    assert totals[False] == pytest.approx(-0.01 * 21)
-    assert totals[True] == pytest.approx(0.0, abs=1e-12)  # the whole episode was a stall
+    # a car that never leaves the start keeps its penalties: standing or reversing there is no safe 0
+    assert totals["still", False] == totals["still", True] == pytest.approx(-0.01 * 21)
+    # one that drove and then stalled gets back at least the no_progress_ms of stalling
+    assert totals["moved", True] - totals["moved", False] >= 0.01 * 20 - 1e-9
 
 
 def test_first_steer_noise(centerline_path):
@@ -330,6 +417,71 @@ def test_first_steer_noise(centerline_path):
 
     with pytest.raises(ValueError, match="first_steer_noise"):
         EnvConfig(centerline=centerline_path, first_steer_noise=1e-6)  # below one steering unit
+
+
+def test_action_sets():
+    binary = ActionSet.binary()
+    assert binary.n == N_ACTIONS == 9 and binary.no_op == NO_OP
+    assert ACTIONS[action_index("left", "brake")] == Inputs(True, False, False, True)
+    assert ACTION_NAMES[:3] == ("left+accelerate", "left+coast", "left+brake")
+
+    analog = ActionSet.analog_steps(0.1)
+    assert len(analog.steer_levels) == 21 and analog.n == 63
+    assert analog.steer_levels[0] == -1.0 and analog.steer_levels[10] == 0.0 and analog.steer_levels[-1] == 1.0
+    a = analog.index(-0.3, "accelerate")
+    assert analog.steer(a) == pytest.approx(-0.3) and analog.steer_units(a) == round(-0.3 * 65536)
+    assert analog.inputs(a) == Inputs(False, False, True, False)  # the steering keys stay released
+    assert analog.index("left", "coast") == 1 and analog.index(0.04, "brake") == analog.index("straight", "brake")
+    assert analog.no_op == analog.index(0.0, "coast") and analog.names[a] == "steer-30%+accelerate"
+    assert analog.features(a).tolist() == pytest.approx([-0.3, 1, 0, 0])
+    assert ActionSet.analog_steps(0.25).steer_levels == (-1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0)
+    with pytest.raises(ValueError, match="divide 1"):
+        ActionSet.analog_steps(0.3)
+    with pytest.raises(ValueError, match="divide 1"):
+        EnvConfig(centerline="unused.npy", analog_steer_step=0.0)
+
+
+def test_analog_steering(centerline_path):
+    with FakeGame() as game:
+        env = make(game, centerline_path, analog_steer_step=0.1)
+        assert env.action_space.n == 63
+        obs, _ = env.reset()
+        assert env.observation_space.shape == (45 - 9 + 4,) and env.observation_space.contains(obs)
+        assert obs[env.layout["prev_action"]].tolist() == [0, 0, 1, 0]  # straight + coast
+
+        def heading_change(steer: float, n: int = 10) -> float:
+            env.reset()
+            game.steer_commands.clear()
+            for _ in range(10):
+                env.step(env.actions.index(0.0, "accelerate"))
+            for _ in range(n):
+                obs, *_ = env.step(env.actions.index(steer, "accelerate"))
+            assert game.inputs[:2] == [False, False]  # never the binary keys
+            assert game.steer_commands == [0] * 10 + [round(steer * 65536)] * n  # every step
+            assert obs[env.layout["prev_action"]] == pytest.approx([steer, 1, 0, 0])
+            return float(obs[env.layout["track_angle"]][0])  # sin of the heading left of the track
+
+        half_left, full_left, half_right = heading_change(-0.5), heading_change(-1.0), heading_change(0.5)
+        assert 0 < half_left < full_left  # the fake game steers in proportion, negative = left
+        assert half_right == pytest.approx(-half_left, abs=1e-6)
+        check_env(env, skip_render_check=True)
+        env.close()
+
+
+def test_analog_steering_with_first_steer_noise(centerline_path):
+    with FakeGame() as game:
+        env = make(game, centerline_path, analog_steer_step=0.1, first_steer_noise=0.00009)
+        for seed in range(6):
+            for steer in (0.3, -1.0, 1.0):
+                env.reset(seed=seed)
+                game.steer_commands.clear()
+                for _ in range(3):
+                    env.step(env.actions.index(steer, "accelerate"))
+                offset, units = env.first_steer_offset, round(steer * 65536)
+                # the offset on the first step only, pointing inward at full lock
+                first = units + offset if abs(steer) < 1 else int(steer) * (65536 - abs(offset))
+                assert game.steer_commands == [first, units, units]
+        env.close()
 
 
 def test_time_limit_truncates(centerline_path):

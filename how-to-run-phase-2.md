@@ -6,8 +6,12 @@ comparing it with your Phase 1 ES run.
 - **Map:** `90 degree test track`, as in Phase 1.
 - **Fair comparison:** PPO uses the same env config (`configs/toy90.yaml`), so
   the same observations, actions, reward and steering noise. It also uses the
-  same network (45 → 64 → 64 → 9, tanh), starting from the same initial
-  weights as an ES run with the same seed.
+  same network (53 → 64 → 64 → 9, tanh), starting from the same initial
+  weights as an ES run with the same seed. ES runs made before 2026-10-31
+  (such as `runs/es_toy90-20261030-185734`) had 45 inputs, without the car
+  dynamics (tilt, angular velocity, gear, turning rate). For a strict
+  comparison with one of those, add `include_car_dynamics: false` under
+  `env_overrides` in `configs/ppo_toy90.yaml`.
 - **Goal:** a PPO policy that reliably finishes, plus the head-to-head numbers:
   environment steps to the first finish, wall time, and lap time.
 - **Prerequisite:** Phase 1 done: game instances that launch windowed with
@@ -81,7 +85,7 @@ It creates a run directory such as `runs/ppo_toy90-20261031-101500` and prints
 the setup:
 
 ```
-ppo, 512 steps x 4 instance(s) = 2048 per iteration, 7689 policy parameters (45 -> 64 -> 64 -> 9), port(s) 8478 8479 8480 8481
+ppo, 512 steps x 4 instance(s) = 2048 per iteration, 8201 policy parameters (53 -> 64 -> 64 -> 9), port(s) 8478 8479 8480 8481
 ```
 
 As in Phase 1, it first checks that all instances play the initial policy
@@ -118,7 +122,9 @@ iter 120 | steps 245760/3000000 | 17 episodes: return mean 31.40 max 41.02, fini
 - `best lap`: the fastest finish of any episode so far, training or greedy.
 
 The scores mean the same as in Phase 1 (same reward): a car that never moves
-scores 0.00, straight off the track at the turn about 9, a finish about 40.
+scores -0.41, straight off the track at the turn about 9, a finish about 40.
+A run whose training episodes all score -0.41 with `no_progress` has learned
+to stay at the start (reversing, say): stop it and report it.
 
 **What to expect:**
 1. At first the policy picks its actions almost at random, so it accelerates
@@ -270,7 +276,8 @@ line's height was lowered onto the ramp and the platform; see
 - **Budget:** 10 M steps, about 3.5 hours at 800 steps/s, with the entropy
   bonus fading over the first 3 M. Extend with `--resume ... --total-steps`.
 - **Larger network:** 256 × 256 hidden units for the actor and the critic
-  (81,000 actor parameters, ten times the toy network). The update after each
+  (96,000 actor parameters with analog steering, about twelve times the toy
+  network). The update after each
   iteration then takes about 0.5 s on 4 learner threads (`torch_threads`)
   instead of 0.25 s, so expect about 10% fewer steps per second.
 - **Wall rays:** four more observations, one ray from each wheel at 45°
@@ -287,8 +294,34 @@ line's height was lowered onto the ramp and the platform; see
   python -m tmnf_rl.tools.build_walls Example_replay.gbx --centerline maps/A01-Race-ground.npy --plot maps/A01-Race-walls.png
   ```
 
-  Policies trained with rays (49 observations) and without (45) do not mix:
-  `evaluate` refuses a policy whose size does not match the env config.
+- **Car dynamics:** eight more observations the game already reports:
+  tilt (pitch and roll, as the world's up direction seen from the car),
+  rotation rate about the car's three axes, gear, and the game's turning
+  rate (the steering as the game applies it). On A01 they
+  tell the policy how the car sits on the ramps and in the air
+  (`include_car_dynamics`, also on in `configs/toy90.yaml`).
+- **Analog steering:** 63 actions instead of 9. The steering goes from full
+  left to full right in steps of 10% of full lock (21 levels, `analog_steer_step:
+  0.1`), each with accelerate, coast or brake, sent through the game's analog
+  steering input with the left/right keys released. The world-record ghost
+  steers this way (its inputs are stored in the replay): a steady 81–89% of
+  full lock through the first slide zone and 68–75% through the second,
+  which the keys (0 or 100% for each 50 ms step) cannot hold. Instead of a
+  one-hot of the previous action, the observation gets its steering (−1 full
+  left to +1 full right) and a one-hot of its throttle: 52 observations in all.
+  Before the first run, check the analog input once with the probe (step 3 of
+  [how-to-run-phase-1.md](how-to-run-phase-1.md)): its last check,
+  `a positive analog steer turns the car right`, must pass. The plugin also
+  changed (it now releases the analog steering when Python disconnects), so
+  run `python -m tmnf_rl.tools.install_plugin` first, while no training is
+  running: the games reload it at once.
+- Policies trained with different inputs do not mix: 52 observations and 63
+  actions with analog steering, 57 observations with rays and car dynamics
+  (`runs/ppo_a01-20261031-114029`), 49 with rays only
+  (`runs/ppo_a01-20261031-101008`), 45 with neither (the earlier runs).
+  `evaluate` refuses a policy whose size does not match the env config, and
+  by default reads the config saved in the policy's run directory, so older
+  runs still evaluate as they were.
 - **Fewer evaluations:** a greedy episode every 25 iterations instead of 5.
   Each one restarts every instance in the middle of its training episode
   (that is the restart with no visible cause), and every 5 iterations cost
@@ -303,22 +336,34 @@ line's height was lowered onto the ramp and the platform; see
   earns 0.1 per metre it moves toward the finish in each step, on top of the
   progress reward, and the distance penalty is off. Flying fast and straight at
   the finish pays the most.
-- **Landing bonus: +50** for crossing the finish line at most 0.2 s after
+- **Landing bonus: +50** for crossing the finish line at most 0.1 s after
   touching down from a flight of at least 1 s that took off in the final jump,
   or while still in the air. That is the world-record way: it lands about
   0.1 s before the line. The 1 s minimum keeps a small hop just before the
   line from counting. Touchdown is seen at the next 50 ms control tick, so the
-  window is effectively 0.20–0.25 s. Change the numbers in `configs/a01.yaml`
+  window is effectively 0.10–0.15 s. Change the numbers in `configs/a01.yaml`
   (`landing_bonus`, `landing_window_ms`, `landing_min_air_ms`).
 - **Slide zones:** the two long left-hand corners after the descent, at
   680–950 m and 1090–1500 m along the line (`slide_zones_m`). There, every
-  km/h the car gains while sliding earns 0.1 (`slide_reward_per_kmh`). Only
-  speed above the fastest the car has already been in that corner counts, so
-  braking and sliding back up to speed earns nothing. The distance penalty
-  still applies. The world-record ghost gains 45 and 67 km/h through them,
-  worth about 4.5 and 6.7 if all of it came while sliding. "Sliding" is the
-  game's own per-wheel flag (any wheel); how it behaves in a speedslide is
-  not yet checked live.
+  km/h the car gains above the fastest it has been in the episode earns 0.1
+  (`slide_reward_per_kmh`), times how much it slides: its slip angle (between
+  the nose and the direction of travel) divided by 3° (`slide_full_slip_deg`),
+  at most 1. So a car at 1° of slip earns a third, and one holding 3° or more
+  earns it all. The world-record ghost holds a steady 2.4–3.2° through both
+  corners (under 0.4° on the straights) while gaining 45 and 67 km/h, worth
+  about 4.5 and 6.7 here. Because the baseline is the episode's top speed,
+  braking before or in a corner and speeding back up earns nothing. The
+  distance penalty still applies.
+
+  The first version paid only while the game's per-wheel sliding flag was on.
+  The run `ppo_a01-20261031-101008` went 3.45 M steps without learning to
+  drift that way: it was never paid, so it had nothing to learn from. The slip
+  angle pays a little from the first corner on and more for every degree
+  closer to the world record's. The console shows `slide 2.30 (slip 1.4 deg)`
+  (mean slide reward and mean slip in the zones over the iteration's training
+  episodes), and `log.csv` has `slide_reward_mean` and `zone_slip_deg`. If
+  `zone_slip_deg` climbs toward 3 while lap times hold or improve, it is
+  learning the speedslide. Watch a replay for weaving, which also makes slip.
 - **Scores** are larger, since the track is ten times longer: 0.1 per metre
   makes about 220 for the whole line, and a finish scores roughly 230–245
   depending on the lap time. At 300 km/h a car flies about 60 m through the
@@ -329,8 +374,8 @@ line's height was lowered onto the ramp and the platform; see
   `landing_bonuses` column once one is earned.
 
 Start a new run for these rules: a run directory keeps the env config it
-started with, so resuming the earlier A01 run would keep the old line and
-rules.
+started with, so resuming an earlier A01 run would keep its old line, rules
+and inputs.
 
 The plan reaches A01 through harder toy maps first (Phase 3), so training
 straight on A01 may stall at the first section it cannot drive. If the
@@ -349,7 +394,7 @@ table in [how-to-run-phase-1.md](how-to-run-phase-1.md).
 |---|---|
 | Training episodes keep scoring about 0 for 50+ iterations | Nothing learns to accelerate. Check that `drive_baseline` still works. If it does, start a new run with `ent_coef: 0.01`. |
 | `entropy` falls below about 0.5 within the first 100,000 steps and the returns stop improving | The policy became certain too early and stopped exploring. Start a new run with `ent_coef: 0.05`. |
-| `entropy` stays near 2.2 for hundreds of iterations | The entropy bonus outweighs the reward. Start a new run with `ent_coef: 0.01`. |
+| `entropy` stays near its maximum (2.2 with 9 actions, 4.1 with 63) for hundreds of iterations | The entropy bonus outweighs the reward. Start a new run with `ent_coef: 0.01`. |
 | `kl` often above 0.05, and returns rise then collapse | Updates are too large. Start a new run with `learning_rate: 0.0001`, or set `target_kl: 0.02`. |
 | `ev` stays near 0 or negative after the first 100 iterations | The critic is not learning. Check that `return mean` varies at all; if every episode scores the same, there is nothing to learn yet. |
 | Training episodes finish, the greedy ones never do | The greedy policy always takes the most likely action, and the sampled one occasionally does something else that matters. Usually this resolves as the entropy fades; give it more steps. |
