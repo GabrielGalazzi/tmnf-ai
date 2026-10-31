@@ -9,6 +9,7 @@ with the car state. While it waits, Python may send any number of commands
 from __future__ import annotations
 
 import logging
+import select
 import socket
 import struct
 import time
@@ -96,16 +97,30 @@ class TMIClient:
         return game_state
 
     def close(self) -> None:
+        """Disconnects; the plugin then releases the controls and resets the game speed.
+
+        The disconnect is sent while the game is paused on a step. Otherwise the
+        game's next step message can reach us after we close: Windows answers
+        unread data with a connection reset, the reset also discards our
+        disconnect on the plugin's side, and the game stays paused (window "Not
+        Responding") until the plugin's timeout runs out.
+        """
         if self._sock is None:
             return
         try:
-            self._sock.sendall(_I32.pack(Msg.C_DISCONNECT))
-        except OSError:
-            pass
-        self._sock.close()
+            if not self.pending and self._queued_step is None:
+                ready, _, _ = select.select([self._sock], [], [], 0.5)  # no step comes in the menus
+                if ready:
+                    self.wait_step(timeout_s=0.5)
+            self._send(_I32.pack(Msg.C_DISCONNECT))
+        except TMIError:
+            pass  # the connection is already gone
+        if self._sock is not None:
+            self._sock.close()
         self._sock = None
         self.pending = False
         self.last_state = None
+        self._queued_step = None
 
     def __enter__(self) -> TMIClient:
         return self
@@ -123,12 +138,13 @@ class TMIClient:
         self.pending = False
         self.last_state = None
 
-    def act(self, left: bool, right: bool, accelerate: bool, brake: bool) -> None:
-        """Sets the binary inputs and continues, in a single packet."""
+    def act(self, left: bool, right: bool, accelerate: bool, brake: bool, steer: int | None = None) -> None:
+        """Sets the binary inputs (and the analog steering, if given) and continues, in a single packet."""
         self._require_pending("act")
-        self._send(
-            struct.pack("<i4Bi", Msg.C_SET_INPUTS, left, right, accelerate, brake, Msg.C_CONTINUE)
-        )
+        packet = struct.pack("<i4B", Msg.C_SET_INPUTS, left, right, accelerate, brake)
+        if steer is not None:
+            packet += struct.pack("<ii", Msg.C_SET_STEER, int(steer))
+        self._send(packet + struct.pack("<i", Msg.C_CONTINUE))
         self.pending = False
         self.last_state = None
 

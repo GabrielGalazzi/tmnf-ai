@@ -10,6 +10,13 @@ population: 48        # 24 mirrored pairs (+eps and -eps), one episode each
 sigma: 0.02           # perturbation std in parameter space
 learning_rate: 0.01   # Adam
 weight_decay: 0.005
+# Mutation boost: once half the candidates drive exactly alike, sigma grows 1.5x per generation
+# (up to sigma_max) until they differ again, then shrinks back to `sigma`. With sigma fixed, a
+# run on the toy map collapsed by generation 6: the policy's outputs had grown so decisive that
+# no sigma = 0.02 perturbation changed a single decision.
+sigma_max: 0.2
+stall_fraction: 0.5
+sigma_growth: 1.5
 seed: 0
 
 hidden: [64, 64]      # 45 -> 64 -> 64 -> 9: 7689 parameters

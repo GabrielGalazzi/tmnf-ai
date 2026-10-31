@@ -1,10 +1,10 @@
 # Phase 0/1 toy map: a straight plus one 90 degree turn.
 # Every key is a field of tmnf_rl.env.config.EnvConfig; omitted keys use its defaults.
 
-centerline: maps/toy90.npy            # from tmnf_rl.tools.record_centerline
-# Argument of TMInterface's `map` command, relative to Documents/TrackMania/Tracks (TMI docs).
-# Confirm it with Tab autocomplete in the TMInterface console (see how-to-run-phase-1.md).
-map: "Challenges/My Challenges/90 degree test track.Challenge.Gbx"
+centerline: maps/toy90.npy            # the author run's line, from tmnf_rl.tools.centerline_from_replay
+# Argument of TMInterface's `map` command, relative to Documents/TrackMania/Tracks/Challenges
+# (verified 2026-10-30). Confirm it with Tab autocomplete in the TMInterface console.
+map: "My Challenges/90 degree test track.Challenge.Gbx"
 
 step_ms: 50          # 20 Hz control
 game_speed: 10.0
@@ -20,6 +20,18 @@ progress_reward_per_m: 0.1
 time_penalty: 0.01
 finish_bonus: 10.0
 finish_time_bonus_per_s: 0.5
+# Driving straight on past the turn earned ~24 m of progress before the car was 20 m off the
+# line, and leaving the track ended the episode at once while a crash cost 2 s of stall
+# penalties: both made full throttle into the turn the best failure. 0.05 per step at 20 m off.
+center_distance_penalty: 0.05
+refund_stall_penalties: true
 
-# Needed once you run extra instances that nobody logs into by hand:
-# autologin: YourProfileName
+# Random analog offset on the first step's steering, uniform in +-0.009% of full lock
+# (+-5 of TMInterface's 65536 steering units), so that episodes do not all replay the same.
+first_steer_noise: 0.00009
+
+# TMInterface's autologin: the account to log into at game start-up, as the login shown under
+# "Account:" in the profile menu, or its 1-based position in that list. Without it every new
+# instance stops at the "Stay offline" notice and never loads the map. TMI saves it in
+# Documents/TMInterface/builtin.txt, so it applies from the next launch on.
+autologin: "1"

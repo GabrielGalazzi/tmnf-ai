@@ -6,7 +6,7 @@ from pathlib import Path
 
 import yaml
 
-from .protocol import DEFAULT_PORT
+from .protocol import DEFAULT_PORT, STEER_FULL
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,16 @@ class EnvConfig:
     time_penalty: float = 0.01  # per step
     finish_bonus: float = 10.0
     finish_time_bonus_per_s: float = 0.5  # per second left before max_episode_ms
+    # Per step, times the distance from the center line / max_center_distance_m. Without it, driving
+    # straight on past a turn still earns progress until the car is max_center_distance_m away.
+    center_distance_penalty: float = 0.0
+    # On a no_progress ending, give back the per-step penalties of the stalled steps, so that
+    # crashing and stopping costs no more than leaving the track (which ends the episode at once).
+    refund_stall_penalties: bool = False
+
+    # Exploration: the first step's steering gets a random analog offset of up to this fraction of
+    # full lock either way (TMInterface's steering resolution is 1/65536), drawn on every reset.
+    first_steer_noise: float = 0.0
 
     # Bridge
     plugin_timeout_ms: int = 60_000  # the game drops us if Python is silent this long
@@ -47,6 +57,13 @@ class EnvConfig:
             "set autorewind false",
         )
     )
+
+    def __post_init__(self):
+        if self.first_steer_noise and not 1 <= self.first_steer_noise * STEER_FULL <= STEER_FULL:
+            raise ValueError(
+                f"first_steer_noise must be between 1/{STEER_FULL} (one steering unit) and 1, "
+                f"got {self.first_steer_noise}"
+            )
 
     @classmethod
     def from_yaml(cls, path: str | Path, **overrides) -> EnvConfig:

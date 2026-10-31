@@ -98,6 +98,7 @@ class OpenAIES:
         self._eps = None
         self.generation += 1
         return {
+            "sigma": self.sigma,
             "grad_norm": float(np.linalg.norm(grad)),
             "step_norm": float(np.linalg.norm(step)),
             "center_norm": float(np.linalg.norm(self.theta)),

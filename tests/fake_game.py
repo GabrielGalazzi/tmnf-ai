@@ -17,7 +17,7 @@ import threading
 import numpy as np
 
 from tmnf_rl.env.centerline import Centerline
-from tmnf_rl.env.protocol import PROTOCOL_VERSION, GameState, Msg
+from tmnf_rl.env.protocol import PROTOCOL_VERSION, STEER_FULL, GameState, Msg
 from tmnf_rl.env.state import CarState
 
 TURN_RADIUS = 40.0
@@ -61,6 +61,8 @@ class FakeGame:
         self.timeout_s = 10.0
         self.in_race = in_race
         self.inputs = [False, False, False, False]  # left, right, up, down
+        self.analog_steer = 0  # C_SET_STEER, used while neither left nor right is held
+        self.steer_commands: list[int] = []
         self._restart()
         self.race_time = start_race_time
 
@@ -99,7 +101,7 @@ class FakeGame:
                 a = -2.0 * np.sign(self.v)
             a -= 0.002 * self.v * abs(self.v)
             self.v = float(np.clip(self.v + a * dt, -15.0, 90.0))
-            steer = float(left) - float(right)
+            steer = float(left) - float(right) if left or right else -self.analog_steer / STEER_FULL
             self.yaw_rate = steer * min(2.5, abs(self.v) / 15.0) * np.sign(self.v)
             self.psi += self.yaw_rate * dt
             self.x += math.sin(self.psi) * self.v * dt
@@ -197,7 +199,8 @@ class FakeGame:
         if msg == Msg.C_SET_INPUTS:
             self.inputs = [b > 0 for b in self._read("<4B")]
         elif msg == Msg.C_SET_STEER:
-            self._read("<i")
+            (self.analog_steer,) = self._read("<i")
+            self.steer_commands.append(self.analog_steer)
         elif msg == Msg.C_SET_SPEED:
             (self.speed,) = self._read("<f")
         elif msg == Msg.C_SET_STEP_PERIOD:

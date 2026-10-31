@@ -17,6 +17,7 @@ from .client import TMIClient, TMIError
 from .config import EnvConfig
 from .geometry import rotation_check
 from .observation import OBS_CLIP, ObservationBuilder
+from .protocol import STEER_FULL
 from .state import CarState
 
 log = logging.getLogger(__name__)
@@ -26,7 +27,8 @@ class TMNFEnv(gym.Env):
     """One game instance, one car, discrete actions, lockstep control.
 
     Episodes start from a savestate captured at race time 0 (or one passed as
-    reset(options={"start_state": bytes})), so every episode replays exactly.
+    reset(options={"start_state": bytes})), so every episode replays exactly:
+    with first_steer_noise, every episode from the same reset(seed=...).
     """
 
     metadata = {"render_modes": []}
@@ -54,6 +56,8 @@ class TMNFEnv(gym.Env):
         self._best_s_time = 0
         self._prev_action = NO_OP
         self._steps = 0
+        self._stall_penalty = 0.0  # per-step penalties since the last progress
+        self.first_steer_offset: int | None = None  # first_steer_noise: analog units added on the first step
         self.timing_anomalies = 0  # control ticks whose race-time spacing != step_ms
         # Wall-clock time of the last step (game simulation + round trip). Kept
         # out of `info` so that info stays deterministic.
@@ -75,6 +79,10 @@ class TMNFEnv(gym.Env):
         self._best_s_time = state.race_time
         self._prev_action = NO_OP
         self._steps = 0
+        self._stall_penalty = 0.0
+        if self.cfg.first_steer_noise:
+            k = int(self.cfg.first_steer_noise * STEER_FULL)
+            self.first_steer_offset = int(self.np_random.integers(-k, k, endpoint=True))
 
         obs = self.obs_builder.build(state, proj, self._prev_action)
         return obs, self._info(state, proj)
@@ -84,7 +92,7 @@ class TMNFEnv(gym.Env):
         cfg = self.cfg
 
         t0 = time.perf_counter()
-        self.client.act(*ACTIONS[a])
+        self._send_action(a)
         state = self.client.wait_step()
         real_dt = time.perf_counter() - t0
 
@@ -100,10 +108,14 @@ class TMNFEnv(gym.Env):
         proj = self.centerline.project(state.position, hint_s=self._s)
         progress = proj.s - self._s
         self._s = proj.s
+        penalty = cfg.time_penalty + cfg.center_distance_penalty * min(1.0, proj.distance / cfg.max_center_distance_m)
+        reward = cfg.progress_reward_per_m * progress - penalty
         if proj.s > self._best_s + cfg.no_progress_min_m:
             self._best_s, self._best_s_time = proj.s, state.race_time
+            self._stall_penalty = 0.0
+        else:
+            self._stall_penalty += penalty
 
-        reward = cfg.progress_reward_per_m * progress - cfg.time_penalty
         elapsed = state.race_time - self._start_race_time
         terminated, truncated, reason = False, False, None
         if state.finished:
@@ -116,6 +128,8 @@ class TMNFEnv(gym.Env):
             terminated, reason = True, "off_track"
         elif state.race_time - self._best_s_time > cfg.no_progress_ms:
             terminated, reason = True, "no_progress"
+            if cfg.refund_stall_penalties:
+                reward += self._stall_penalty
         elif elapsed >= cfg.max_episode_ms:
             truncated, reason = True, "time_limit"
 
@@ -127,9 +141,7 @@ class TMNFEnv(gym.Env):
         return obs, float(reward), terminated, truncated, info
 
     def close(self):
-        if self.client.connected:
-            self.client.continue_()
-            self.client.close()
+        self.client.close()  # disconnects while paused; the game then runs on by itself
 
     # ------------------------------------------------------------------ extras
 
@@ -158,6 +170,29 @@ class TMNFEnv(gym.Env):
             "finished": state.finished,
             "finish_time_ms": state.finish_time if state.finished else None,
         }
+
+    def _send_action(self, a: int) -> None:
+        """Sends the inputs and lets the game run to the next control tick.
+
+        With first_steer_noise the first step steers through the analog input
+        instead: the action's steering (full lock or straight) plus the offset
+        drawn at reset, pointing inward at full lock. The second step sets the
+        analog input back to 0, before the binary inputs, in case the game
+        lets whichever input changed last win (unverified).
+        """
+        inputs = ACTIONS[a]
+        offset = self.first_steer_offset  # None without first_steer_noise
+        if offset is None or self._steps > 1:
+            self.client.act(*inputs)
+        elif self._steps == 0:
+            if inputs.left or inputs.right:
+                steer = (STEER_FULL - abs(offset)) * (1 if inputs.right else -1)
+            else:
+                steer = offset
+            self.client.act(False, False, inputs.accelerate, inputs.brake, steer=steer)
+        else:
+            self.client.set_steer(0)
+            self.client.act(*inputs)
 
     def _ensure_ready(self) -> None:
         c = self.client

@@ -114,6 +114,72 @@ def test_off_track_terminates(centerline_path):
         env.close()
 
 
+def test_center_distance_penalty(centerline_path):
+    actions = [action_index("straight", "accelerate")] * 10 + [action_index("left", "accelerate")] * 50
+    rewards, distances = {}, []
+    with FakeGame() as game:
+        for penalty in (0.0, 0.05):
+            env = make(game, centerline_path, center_distance_penalty=penalty, max_center_distance_m=10.0)
+            env.reset()
+            rewards[penalty] = []
+            for a in actions:
+                _, reward, terminated, _, info = env.step(a)
+                rewards[penalty].append(reward)
+                distances.append(info["center_distance_m"])
+                if terminated:
+                    break
+            env.close()
+    assert info["reason"] == "off_track"
+    distances = np.array(distances[len(rewards[0.0]):])  # those of the second run (the same trajectory)
+    extra = np.array(rewards[0.0]) - np.array(rewards[0.05])
+    assert np.allclose(extra, 0.05 * np.minimum(1.0, distances / 10.0))
+    assert extra[-1] == pytest.approx(0.05)  # capped beyond max_center_distance_m
+
+
+def test_stall_penalties_are_refunded(centerline_path):
+    totals = {}
+    with FakeGame() as game:
+        for refund in (False, True):
+            env = make(game, centerline_path, no_progress_ms=1000, refund_stall_penalties=refund)
+            totals[refund], info = run(env, lambda obs: action_index("straight", "coast"))  # never moves
+            assert info["reason"] == "no_progress"
+            env.close()
+    assert totals[False] == pytest.approx(-0.01 * 21)
+    assert totals[True] == pytest.approx(0.0, abs=1e-12)  # the whole episode was a stall
+
+
+def test_first_steer_noise(centerline_path):
+    straight, left = action_index("straight", "accelerate"), action_index("left", "accelerate")
+    with FakeGame() as game:
+        env = make(game, centerline_path, first_steer_noise=0.00009)
+
+        def episode(seed, first, n=60):
+            env.reset(seed=seed)
+            game.steer_commands.clear()
+            for a in [first] + [straight] * (n - 1):
+                env.step(a)
+            return env.first_steer_offset, list(game.steer_commands), env.client.last_state.position.copy()
+
+        offsets = {}
+        for seed in range(12):
+            offset, commands, position = episode(seed, straight)
+            assert -5 <= offset <= 5  # 0.009% of 65536
+            assert commands == [offset, 0]  # the first step only, then back to the binary inputs
+            offsets.setdefault(offset, []).append(position)
+        assert len(offsets) > 1
+        for positions in offsets.values():  # same offset, same episode
+            assert all(np.array_equal(p, positions[0]) for p in positions)
+        a, b = (positions[0] for positions in list(offsets.values())[:2])
+        assert not np.array_equal(a, b)  # another offset, another trajectory
+
+        offset, commands, _ = episode(3, left)
+        assert commands == [-(65536 - abs(offset)), 0]  # full lock, the offset pointing inward
+        env.close()
+
+    with pytest.raises(ValueError, match="first_steer_noise"):
+        EnvConfig(centerline=centerline_path, first_steer_noise=1e-6)  # below one steering unit
+
+
 def test_time_limit_truncates(centerline_path):
     with FakeGame() as game:
         env = make(game, centerline_path, max_episode_ms=1500)
@@ -176,3 +242,40 @@ def test_client_refuses_to_deadlock(centerline_path):
         state = client.wait_step()
         assert client.pending and state.race_time < 0
         client.close()
+
+
+def test_close_disconnects_while_paused():
+    """A fast game sends its next step right after C_CONTINUE. Closing with that
+    step unread makes Windows reset the connection, which also discards our
+    C_DISCONNECT on the game's side, so close() must read the step first."""
+    import socket
+    import struct
+    import threading
+    import time
+
+    from tmnf_rl.env.protocol import PROTOCOL_VERSION, GameState, Msg
+
+    server = socket.create_server(("127.0.0.1", 0))
+    received = []
+
+    def game():
+        conn, _ = server.accept()
+        conn.sendall(struct.pack("<iii", Msg.S_HELLO, PROTOCOL_VERSION, GameState.LOCAL_RACE))
+        assert struct.unpack("<i", conn.recv(4))[0] == Msg.C_CONTINUE
+        conn.sendall(struct.pack("<i", Msg.S_STEP) + bytes(STATE_STRUCT.size))
+        time.sleep(0.2)  # the client has closed by now
+        try:
+            received.append(struct.unpack("<i", conn.recv(4))[0])
+        except OSError as err:
+            received.append(err)
+        conn.close()
+
+    thread = threading.Thread(target=game)
+    thread.start()
+    client = TMIClient(port=server.getsockname()[1], timeout_s=5)
+    client.connect(wait_s=5)
+    client.continue_()
+    client.close()
+    thread.join(5)
+    server.close()
+    assert received == [Msg.C_DISCONNECT]

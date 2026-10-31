@@ -10,7 +10,7 @@ import yaml
 
 from tmnf_rl.env import EnvConfig
 from tmnf_rl.es import ESConfig, MLPPolicy, MLPSpec, ParallelEvaluator, SerialEvaluator, start_run, train
-from tmnf_rl.es.trainer import check_instances_agree
+from tmnf_rl.es.trainer import check_instances_agree, episode_seed
 from tmnf_rl.tools import evaluate, train_es
 
 from .fake_game import FakeGame, fake_centerline
@@ -33,9 +33,11 @@ def read_log(run_dir) -> list[dict]:
     return list(csv.DictReader((run_dir / "log.csv").read_text().splitlines()))
 
 
-def write_configs(tmp_path, centerline_path, port, **es) -> str:
+def write_configs(tmp_path, centerline_path, port, env: dict | None = None, **es) -> str:
     env_path = tmp_path / "env.yaml"
-    env_path.write_text(yaml.safe_dump({"centerline": centerline_path, "port": port, "max_episode_ms": 3000}))
+    env_path.write_text(
+        yaml.safe_dump({"centerline": centerline_path, "port": port, "max_episode_ms": 3000, **(env or {})})
+    )
     es_path = tmp_path / "es.yaml"
     es_path.write_text(yaml.safe_dump({"env": str(env_path), "population": 4, "checkpoint_every": 1, **es}))
     return str(es_path)
@@ -62,6 +64,23 @@ def test_parallel_evaluator_matches_serial(centerline_path):
         with SerialEvaluator(cfg.replace(port=g1.port), spec) as ev:
             serial = ev.evaluate(params)
     assert parallel == serial
+
+
+def test_seeded_episodes_with_steering_noise(centerline_path):
+    spec = MLPSpec(obs_size=45)
+    params = random_params(spec, 2)
+    cfg = EnvConfig(centerline=centerline_path, max_episode_ms=5000, first_steer_noise=0.00009)
+    jobs, seeds = [params[0]] * 3, [1, 2, 1]
+    with FakeGame() as g1, FakeGame() as g2:
+        with ParallelEvaluator(cfg, [g1.port, g2.port], spec) as pool:
+            parallel = pool.evaluate(jobs, seeds)
+            assert check_instances_agree(pool, params[1], seed=5)
+        with SerialEvaluator(cfg.replace(port=g1.port), spec) as ev:
+            serial = ev.evaluate(jobs, seeds)
+            with pytest.raises(ValueError, match="seeds"):
+                ev.evaluate(jobs, seeds[:2])
+    assert parallel == serial
+    assert parallel[0] == parallel[2] and parallel[0].seed == 1
 
 
 @pytest.fixture
@@ -124,6 +143,40 @@ def test_train_tool_writes_the_run_and_resumes_exactly(tmp_path, centerline_path
         {k: v for k, v in r.items() if k not in timing} for r in rows
     ]
     assert np.array_equal(MLPPolicy.load(split / "center.npz").params, MLPPolicy.load(straight / "center.npz").params)
+
+
+def test_steering_noise_and_mutation_boost_in_training(tmp_path, centerline_path, monkeypatch, capsys):
+    with FakeGame() as game:
+        es_path = write_configs(
+            tmp_path, centerline_path, game.port, env={"first_steer_noise": 0.00009},
+            generations=3, sigma_max=0.04, stall_fraction=0.01,  # every generation counts as stalled
+        )
+        straight, split = tmp_path / "straight", tmp_path / "split"
+        assert run_main(train_es, monkeypatch, "--config", es_path, "--run-dir", str(straight)) == 0
+        assert run_main(train_es, monkeypatch, "--config", es_path, "--run-dir", str(split), "--generations", "2") == 0
+        assert run_main(train_es, monkeypatch, "--resume", str(split), "--generations", "3") == 0
+        capsys.readouterr()
+        assert run_main(evaluate, monkeypatch, str(straight / "center.npz")) in (0, 1)
+    assert "identical to the episode recorded in training" in capsys.readouterr().out
+
+    rows = read_log(straight)
+    assert [float(r["sigma"]) for r in rows] == pytest.approx([0.02, 0.03, 0.04])  # grows 1.5x, capped
+    assert all(0 < float(r["same_actions"]) <= 1 for r in rows)
+    result = MLPPolicy.load(straight / "center.npz").meta["result"]
+    assert result["seed"] == episode_seed(ESConfig.from_yaml(es_path), 2)
+    timing = {"wall_s", "gen_s", "steps_per_s", "timing_anomalies"}
+    assert [{k: v for k, v in r.items() if k not in timing} for r in read_log(split)] == [
+        {k: v for k, v in r.items() if k not in timing} for r in rows
+    ]
+
+
+def test_resuming_an_older_run_keeps_its_log_columns(tmp_path):
+    from tmnf_rl.es.trainer import _append_csv
+
+    path = tmp_path / "log.csv"
+    path.write_text("generation,return_max\n0,1.5\n")
+    _append_csv(path, {"generation": 1, "same_actions": 0.5, "return_max": 2.5})
+    assert read_log(tmp_path) == [{"generation": "0", "return_max": "1.5"}, {"generation": "1", "return_max": "2.5"}]
 
 
 def test_sep_cmaes_run(tmp_path, centerline_path, monkeypatch):

@@ -15,3 +15,7 @@ no_progress_ms: 2000
 max_center_distance_m: 25.0  # the replay follows a racing line, not the middle of the road
 
 include_progress: true
+
+center_distance_penalty: 0.05  # per step at max_center_distance_m from the line (see toy90.yaml)
+refund_stall_penalties: true
+first_steer_noise: 0.00009     # +-0.009% of full lock on the first step's steering

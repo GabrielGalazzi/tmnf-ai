@@ -1,0 +1,19 @@
+{
+  "map_name": "90 degree test track",
+  "map_uid": "9XFJxMqIoqfG8uevts0xceXHJS6",
+  "source": "replay Galazzi_Unnamed.Replay.gbx (the author run, recorded before the map was named: replay uid 9n9xNhb1vdNnuDnF58quM8hxRxa, same blocks)",
+  "replay_player": "Galazzi",
+  "recorded_finish_ms": 5950,
+  "checkpoint_times_ms": [
+    5950
+  ],
+  "medal_times_ms": {
+    "bronze": 9000,
+    "silver": 8000,
+    "gold": 7000,
+    "author": 5950
+  },
+  "spacing_m": 0.5011024632864245,
+  "length_m": 217.43075910310463,
+  "n_points": 435
+}

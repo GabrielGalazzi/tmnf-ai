@@ -1,0 +1,409 @@
+# CLAUDE.md
+
+RL agent for Trackmania Nations Forever (TMNF), driven from low-dimensional car
+state. The roadmap is in [tmnf-rl-plan.md](tmnf-rl-plan.md) (ES, then PPO, then
+both combined, from toy maps up to A01). User-facing setup and commands are in
+[README.md](README.md).
+
+## Status (2026-10-30)
+
+- **Phase 0 (infrastructure) is written and tested offline only.** Nothing has
+  run against the real game yet. The first live step is
+  `python -m tmnf_rl.tools.probe` with the game in a race on a map that starts
+  with a straight (A01 works).
+- **Phase 1 (ES) is written and tested offline only** (`tmnf_rl/es/`,
+  `tmnf_rl/eval/`, tools `train_es` and `evaluate`). On the fake track,
+  OpenAI-ES (pop 32) gets a finishing center policy by generation ~15 and
+  sep-CMA-ES by ~8; the learned policy also finished 6/6 perturbed starts.
+  Not yet run on the real game.
+  [how-to-run-phase-1.md](how-to-run-phase-1.md) is the user's step-by-step
+  tutorial (Phase 0 live checks, then training, evaluation, CMA-ES
+  comparison); keep it in sync with the tools' flags and output.
+- Phase 2+ (PPO) has not started; `tmnf_rl/ppo/` does not exist yet.
+- The toy map exists: `My Challenges/90 degree test track.Challenge.Gbx`
+  (`configs/toy90.yaml` points at it), uid `9XFJxMqIoqfG8uevts0xceXHJS6`,
+  author Galazzi. Medals: author 5.95 s, gold 7.00, silver 8.00, bronze 9.00.
+  Blocks: StartLine (11,1,15) dir 0, road (11,1,16..17), GTCurve2 dir 1 at
+  (10,1,18), road (9..8,1,19) dir 1, FinishLine (7,1,19). No checkpoints.
+  `maps/toy90.npy` is now the **author run's racing line** (217.4 m): the user
+  chose it over the road center, running centerline_from_replay on
+  `Tracks/Replays/Autosaves/Galazzi_Unnamed.Replay.gbx` (5.95 s, recorded
+  before the map was named, so its uid is `9n9x...`; the blocks are identical).
+  Its sidecar's map_name/map_uid were then patched by hand to the real map:
+  a wrong uid makes `_configure` reload the map on every (re)connect. That run
+  cuts up to 11.3 m inside the road center. The road-center alternative
+  (233.3 m: straight at x=368 (+z), GTCurve2 as a 48 m quarter circle about
+  (320, 576), straight at z=624 (-x), y=9.36) was built by a one-off script,
+  not a tool.
+- The first three live ES runs (2026-10-30, `runs/es_toy90-20261030-17*`)
+  hung before generation 0, for two reasons. Extra instances sat on
+  TMInterface's "Stay offline" notice, so the queued map never loaded (fixed
+  with `autologin`, see below). And three of four instances ran **full
+  screen**, which minimizes on alt-tab; a minimized TMNF stops its game loop
+  (0% CPU), so the plugin goes silent. Instances must run windowed (TmForeverLauncher: untick Fullscreen,
+  small Windowed Resolution) and never be minimized; covered/unfocused is fine.
+  Also seen: the plugin notices a vanished Python client only inside a race
+  tick (60 s `plugin_timeout_ms`), so a game in the menus keeps a dead client
+  and leaves new connections hanging (SynSent).
+- The fourth run (`runs/es_toy90-20261030-180832`, ports 8478-8481, games
+  launched 17:44) ran, but on instances 3 and 4 (8480/8481) the car ignored
+  every input: race clock running, "Go!" shown, speed 0, HUD odometer 0 m,
+  every episode ended on no_progress at 2.05 s (return -0.4008). Half the
+  episodes and most center evaluations were wasted until generation 351, when
+  the user **clicked each game window** and both cars drove at once, rewinding
+  to the same start savestates. So the lock lives in the game instance, not in
+  the savestate. Trigger not identified: on a spare instance, 34 start-state
+  captures (give-up restarts and fresh map loads) and finish-then-rewind runs
+  all drove normally. `check_instances_agree` only logs an error, so the run
+  carried on. Also found: after an unattended normal finish (no client, so no
+  PreventSimulationFinish) the game stays on the podium, a new client's `map`
+  is queued but ignored, and `wait_for_race_start` times out.
+  `maps/A01-Race.npy` + `configs/a01.yaml` exist, built from `Example_replay.gbx`
+  (a racing line, not the road center).
+- The fifth run (`runs/es_toy90-20261030-183207`, 14 generations) collapsed
+  onto "full throttle straight": from generation 5 at least half the
+  candidates drove the identical 84 steps (return 10.0584, off_track at 109 m
+  of 217 m), although generations 1-4 had 1-3 finishers (best 6.55 s, return
+  42.1). Two causes, both addressed 2026-10-30 (offline tests only; not yet
+  run live):
+  - Reward: going straight on past the turn earned ~24 m of progress while
+    leaving the line, and off_track ended at once while a crash-and-stop paid
+    2 s of stall penalties (-0.4). Added `center_distance_penalty` (0.05 per
+    step at max_center_distance_m, linear) and `refund_stall_penalties` (a
+    no_progress ending gives back the per-step penalties since the last
+    progress), both on in toy90.yaml and a01.yaml. A car that never moves now
+    scores 0.00, not -0.41.
+  - Exploration: OpenAI-ES mutates every weight of every candidate
+    (Gaussian, sigma 0.02), but Adam (lr 0.01 = half a sigma per weight per
+    generation) grew the logit margins until no sigma = 0.02 perturbation
+    changed any decision on the straight (measured offline on the saved
+    generation-13 center: 0% at 0.02, 33% of candidates at 0.05, 81% at 0.1).
+    Added a stall-triggered boost (ESConfig `sigma_max`, `stall_fraction`,
+    `sigma_growth`; on in es_toy90.yaml: 0.2, 0.5, 1.5).
+  - Also added at the user's request: `first_steer_noise` (0.00009 =
+    +-0.009% of full lock = +-5 steering units on the first step), see the
+    environment section.
+- Phase 1 time budget, re-estimated for this map (unmeasured until
+  `benchmark` runs): the plan assumed 30 s episodes (5 h for 500 generations);
+  episodes here last ~2-4 s early (crash, no progress) and ~6-9 s once it
+  finishes, so at 10x with 4 instances, ~8-10 s per generation and ~1-1.5 h
+  for 500. Scale by the speed-up the benchmark shows actually holds.
+- Phase 0 (1734006) and Phase 1 (352384c) are committed. Do not commit unless asked.
+- Offered, not done: extract the map embedded in a replay (body chunk
+  0x03093002 holds a full .Challenge.Gbx) into the Tracks folder so TMI's
+  `map` command can load it.
+
+## Machine setup (verified)
+
+- Hardware (checked 2026-10-30): Alienware m16 R2 laptop. Intel Core Ultra 9
+  185H: 16 cores / 22 threads = 6 P-cores (with HT) + 8 E-cores + 2 low-power
+  E-cores, 2.3 GHz base (what WMI reports as "max"), up to 5.1 GHz turbo.
+  32 GB DDR5-5600 (2 x 16 GB). GPUs: NVIDIA RTX 4070 Laptop (8 GB) and Intel
+  Arc iGPU, hybrid graphics; the internal 2560x1600 240 Hz panel runs on the
+  Arc. Two NVMe SSDs (SK hynix 1 TB with C:, WD SN750 SE 500 GB); C: had
+  148 GB free. Windows power plan "Equilibrado" (Balanced); on AC power.
+- What that means for training: each TMNF instance is essentially one
+  thread, and the plugin busy-waits while Python thinks, so every instance
+  keeps one core at 100%. About 6 instances fit on the P-cores; more spill
+  onto E-cores and run slower (the ES pool hands jobs to whichever worker is
+  free, so a slow instance just takes fewer). On hybrid CPUs Windows may push
+  unfocused windows onto E-cores (power throttling); if the benchmark shows
+  unfocused instances lagging, try `powercfg /powerthrottling disable /path
+  "<...>\TmForever.exe"` or the Best performance power mode. A laptop under
+  hours of all-core load throttles thermally: plug in, use the vendor's
+  performance mode. The GPU does not matter for ES (numpy on CPU).
+- Windows 11, locale pt-BR (system error messages are in Portuguese).
+  PowerShell 5.1 is the main shell; Git Bash also available.
+- Python 3.11.9, Microsoft Store build. Packages live in the **user**
+  site-packages, so `python -I` hides numpy and friends; use `python -P` when
+  isolation is wanted. Installed: numpy 2.1, gymnasium 1.2, torch 2.9.0+cu130,
+  scipy, psutil, pytest, pyyaml, pywin32, matplotlib, pandas. No `cma`, no
+  `python-lzo`.
+- torch works with CUDA on the RTX 4070 (verified 2026-10-30 by a real
+  import and a matmul on cuda:0). It was broken before that: one of its
+  11,591 files, `torch/_vendor/packaging/version.py`, was empty. It was
+  restored from PyTorch v2.9.0's source converted to CRLF, which matches the
+  sha256 in the wheel's RECORD exactly. If torch breaks again, compare the
+  files against RECORD sizes first. `importlib.util.find_spec` reported torch
+  as present while it was broken: check packages with a real import.
+  The package is **not** pip-installed; run everything from the repo root
+  with `python -m ...`.
+- TMNF (Steam): `C:\Program Files (x86)\Steam\steamapps\common\TrackMania Nations Forever`.
+- TMInterface **2.2.1** (2.1.0 also downloaded) via TMLoader
+  (`%LOCALAPPDATA%\TMLoader\TMLoader.exe`), profile **"RF Profile"** (the only
+  profile; enables the TMInterface mod).
+- TMInterface user folder: `Documents\TMInterface` (`Plugins\`, `builtin.txt`
+  with the user's settings; `auto_reload_plugins` is true, so plugins reload
+  when the file changes).
+- The bridge plugin is installed at `Documents\TMInterface\Plugins\TMRLBridge.as`.
+  **After editing `plugin/TMRLBridge.as`, rerun `python -m tmnf_rl.tools.install_plugin`.**
+- TMNF player profile file: `Documents\TrackMania\Profiles\Galazzi.Profile.Gbx`
+  (the only profile; login `Galazzi`). `builtin.txt` has `autologin "1"`
+  (set 2026-10-30; it was `""` before), and `configs/toy90.yaml` sets
+  `autologin: "1"`, so every connection sets it again.
+
+## Architecture
+
+TMInterface 2.x is incompatible with the old `tminterface` Python package
+(which talks to TMI 1.x via shared memory). The bridge is our own AngelScript
+plugin plus a socket client, modeled on Linesight's `Python_Link.as`.
+
+- `plugin/TMRLBridge.as`: listens on 127.0.0.1:`tmrl_port` (default 8478; set
+  per instance with `/configstring="set tmrl_port N"`, read via a queued
+  custom command so the configstring is applied first).
+- **Lockstep:** in `OnRunStep`, every `stepPeriod` ms of race time (and every
+  tick after the race ends), the plugin sends `S_STEP` + a state block and
+  busy-waits for commands until `C_CONTINUE`. Game time per decision is exact
+  at any game speed. On connect it sends `S_HELLO` from `Render()` (deferred
+  while in StartUp) and also waits for `C_CONTINUE`. Outside a step, queued
+  commands are served from `Render()`.
+- Every plugin→Python message starts with an int32 tag (`S_HELLO`, `S_STEP`,
+  `S_RESPONSE`). Requests sent while the game runs are answered on the next
+  tick, so `TMIClient._request` queues an `S_STEP` that arrives first.
+- `TMIClient.pending` is true while the game is paused waiting for us.
+  `act()` = set inputs + continue in one packet. `wait_step()` refuses to run
+  while pending (that would deadlock).
+- **Disconnect only while paused** (`TMIClient.close()` reads an in-flight
+  `S_STEP` first; `TMNFEnv.close()` no longer continues before closing).
+  Closing a socket with unread data makes Windows send a reset (10054), and
+  the reset discards the plugin's unread `C_DISCONNECT`. The plugin then sat
+  in `ServeUntilContinue` for `plugin_timeout_ms` (60 s) with the game paused
+  and its window "Not Responding". Seen after every multi-instance benchmark
+  at 30x (the worker exits right after close); fixed 2026-10-30, regression
+  test `test_close_disconnects_while_paused`.
+- `DropClient()` in the plugin releases the inputs and sets the speed back to
+  1x, however the client goes (disconnect, timeout, crash). Before that, a
+  game left at 10-30x after a run kept racing unattended and stayed "Not
+  Responding".
+- On finish (`OnCheckpointCountChanged` with current == target) the plugin
+  records `finishTime` and calls `PreventSimulationFinish()` so the env can
+  rewind instead of hitting the finish screen.
+- Episodes: the env captures a savestate at race time 0 (giving up a race in
+  progress if needed) and every `reset()` rewinds to it, so episodes replay
+  exactly. `reset(options={"start_state": bytes})` starts elsewhere (curriculum).
+
+### Files that must stay in sync
+
+| What | Where |
+|---|---|
+| Message tags, protocol version | `plugin/TMRLBridge.as` (`TmrlMsg`) ↔ `tmnf_rl/env/protocol.py` |
+| State block: 20 int32 then 30 float32 (`<20i30f`, 200 bytes) | `WriteState()` in the plugin ↔ `tmnf_rl/env/state.py` |
+| Fake game for tests | `tests/fake_game.py` implements the same protocol; update it with any protocol change |
+
+### Environment (`tmnf_rl/env/`)
+
+- `tmnf_env.py`: `TMNFEnv` (Gymnasium), `make_env`, `make_vec_env`
+  (AsyncVectorEnv, one game instance per port).
+- Actions: `Discrete(9)` = {left, straight, right} × {accelerate, coast, brake}
+  (`actions.py`; `NO_OP` = straight+coast). With `first_steer_noise`, the
+  first step of an episode steers through the analog input instead (binary
+  left/right released): 0 or full lock ±65536, plus an integer offset drawn
+  at reset from `env.np_random` in ±floor(noise × 65536), pointing inward at
+  full lock; the second step sends analog 0 *before* the binary inputs.
+  Unverified live: how TMNF combines analog and binary steering (the order
+  is chosen to work if the last input changed wins), and whether ±5 units
+  for 50 ms from a standstill changes the run at all
+  (`check_determinism --noise` tells). `env.first_steer_offset` holds the
+  draw; `reset(seed=...)` reproduces it. Known gap: the plugin's
+  `DropClient()` releases only the binary inputs, so a client lost between
+  the first and second step leaves the analog input set for a later session
+  with the noise off (not fixed, to avoid reloading the plugin in running
+  games; one `sim.SetInputState(InputType::Steer, 0)` line would do it).
+- Observation (`observation.py`, 45 dims by default): wheel contact ×4, wheel
+  sliding ×4, sin/cos of heading vs. track, local velocity (fwd, left, up)/100,
+  yaw rate/π, signed center offset, 10 lookahead points (fwd, left)/max
+  distance, previous action one-hot, progress fraction (Phase 1 only:
+  `include_progress`). Clipped to ±5.
+- Reward: 0.1/m of center-line progress, −0.01/step, finish bonus 10 +
+  0.5/s left before `max_episode_ms`; optionally −`center_distance_penalty`
+  × min(1, distance / `max_center_distance_m`) per step, and with
+  `refund_stall_penalties` a no_progress ending adds back the per-step
+  penalties since the last best-progress update. Both default off in
+  `EnvConfig` (old run dirs resume unchanged), on in the configs. Under
+  centered ranks only the order of returns matters, so constant shifts
+  (e.g. a crash penalty) change nothing; a per-step wall-contact penalty was
+  rejected because it would also punish turning into the wall and stopping.
+  Sliding is not penalized (plan decision).
+- Ends: finished, off track (3D distance to line > `max_center_distance_m`),
+  no progress ≥1 m for `no_progress_ms`, not in race; time limit → truncated.
+- `info` must stay deterministic (Gymnasium `check_env` compares infos), so
+  wall-clock timing lives in attributes: `env.last_step_real_ms`,
+  `env.timing_anomalies`.
+- `centerline.py`: (N,3) points 0.5 m apart, `.npy` + `.json` sidecar
+  (map_uid/map_name; env warns on mismatch). Projection searches a window
+  around the previous progress so nearby track sections are not confused.
+  `point_at` extrapolates straight past both ends.
+- `geometry.py`: world y is up, 2D vectors are (x, z). Two **unverified**
+  constants, both checked by the probe: `ROTATION_COLUMNS_ARE_AXES` (columns
+  of the row-stacked mat3 are car left/up/forward, as in Linesight) and
+  `WORLD_IS_RIGHT_HANDED` (left = up × forward). The env also logs an error
+  once if the rotation disagrees with the game's `CurrentLocalSpeed`.
+- `baseline.py`: `PursuitController` uses only the observation (Phase 0 exit test).
+- `launcher.py`: starts instances via
+  `TMLoader.exe run TmForever "RF Profile" /configstring="set tmrl_port N"`.
+- `replay.py`: reads `.Replay.Gbx` for `Centerline.from_replay` (see below).
+
+### Evolution strategies (`tmnf_rl/es/`, Phase 1)
+
+- `policy.py`: `MLPSpec` + `MLPPolicy`, numpy MLP (default 45→64→64→9 tanh,
+  7689 params), flat float64 vector (per layer: W (fan_in, fan_out) row-major,
+  then b), **argmax** action. Normc init, output layer ×0.01. Saved as `.npz`
+  with `params`, `spec` and `meta` (JSON strings); PPO should export to the
+  same format so `evaluate` works on it.
+- `openai_es.py`: `OpenAIES` (mirrored pairs: first half +ε, second half −ε),
+  `centered_ranks` (ties share their average rank, so identical stalls give
+  no gradient), `Adam`. `cmaes.py`: `SepCMAES` (diagonal; full CMA-ES at 7.7k
+  dims is ~0.5 GB and an O(n³) eigendecomposition per generation). Both use
+  ask()/tell(fitness), maximize, and expose `.center`.
+- `pool.py`: `SerialEvaluator` (in-process, one port) and `ParallelEvaluator`
+  (spawned worker per port, jobs handed to whichever is free, workers ignore
+  SIGINT, errors come back as tracebacks). `score()` retries an episode twice
+  after a `TMIError` (the env reconnects on reset).
+- `trainer.py`: `start_run` / `load_run` / `train`. Generation g evaluates the
+  candidates plus the pre-update center in one batch, all with the env seed
+  `episode_seed(cfg, g)` (SeedSequence([seed, g]); no state, so resume stays
+  exact): common random numbers, every candidate gets the same steering
+  offset, each generation a new one. `same_actions_fraction` (share of
+  candidates playing the most common action sequence) is logged as
+  `same_actions`; for openai_es with `sigma_max` > 0, `adapt_sigma` sets
+  `opt.sigma` after `tell()`: ×`sigma_growth` (cap `sigma_max`) when
+  `same_actions` ≥ `stall_fraction`, else ÷ (floor `sigma`). OpenAIES stats
+  now include `sigma` (the value used that generation). `_append_csv` keeps
+  an existing log's header, so resuming an older run drops new columns. Run dir: `es_config.yaml`,
+  `env_config.yaml` (resolved; resume uses it), `log.csv`, `best.npz`,
+  `center.npz`, `center_gNNNN.npz`, `state.pkl` (pickled `TrainState`
+  including optimizer and RNG, written atomically after the CSV row).
+  Resuming is exact (tested). With >1 instance it first checks that all
+  instances score the initial policy identically (same seed on all).
+- Evaluator jobs carry an optional seed (`evaluate(params, seeds)`,
+  `evaluate_on_all(params, seed)`); `EpisodeResult.seed` records it, and
+  `evaluate` replays the clean run with the recorded seed.
+- `config.py`: `ESConfig`, YAML with `env:` (path to an EnvConfig YAML) and
+  optional `env_overrides`; unknown keys raise.
+- `tmnf_rl/eval/`: `run_episode` → `EpisodeResult` (wall-clock fields
+  `compare=False`, so `==` means same episode), `random_actions` (also used by
+  check_determinism), `tmi_input_script`. Unverified: whether plugin race time t
+  matches TMI script time t (`--offset-ms`).
+
+### Tools (`python -m tmnf_rl.tools.<name>`)
+
+`install_plugin`, `probe`, `record_centerline` (drive a lap yourself),
+`centerline_from_replay`, `check_determinism` (forces first_steer_noise off;
+`--noise` keeps it with seed k for run k and passes if different offsets
+diverge and equal ones match), `drive_baseline`, `benchmark`
+(`--ports` for parallel instances), `launch`, `train_es` (`--config` or
+`--resume`), `evaluate` (clean run, `--perturbed N`, `--export-inputs`).
+
+## Facts learned the hard way
+
+### TMInterface 2 AngelScript API
+- Reference: https://donadigo.com/tminterface/plugins/api/all (single page).
+  Linesight's bridge for comparison:
+  https://github.com/Linesight-RL/linesight/blob/main/trackmania_rl/tmi_interaction/Python_Link.as
+- Per-wheel data exists: `sim.Wheels.FrontLeft.RTState.HasGroundContact /
+  IsSliding / DamperAbsorbVal / ContactMaterialId`.
+- There is no sleep function and `Net::Socket` has no `Close()`: waits are
+  busy loops on `Available`, and dropping a socket means nulling the handle.
+- `map <path>` resolves relative to `Tracks/Challenges` (verified
+  2026-10-30: `map "My Challenges/90 degree test track.Challenge.Gbx"` from
+  the main menu loads the map; the env then reaches race time 0 in ~1.4 s).
+  The console autocompletes track names. Whether `map` reaches campaign maps
+  inside the game's packs is unverified. From the menus TMI answers "The map
+  was successfully queued" even when the game cannot load it yet.
+- **"Stay offline" notice:** at every start-up TMInterface shows a dialog
+  ("You are currently running the game with TMInterface... click 'Stay
+  offline'"; text hard-coded in TMInterface.dll, no variable turns it off).
+  Until it is clicked, a queued `map` never loads and the trainer hangs.
+  The `autologin` variable (https://donadigo.com/tminterface/variables: the
+  account login, or a 1-based index into the profile list) skips it: verified
+  2026-10-30, a fresh instance went straight to the main menu. TMI reads it
+  at start-up from `builtin.txt`, so it applies from the next launch.
+  Linesight relies on the same variable.
+- `tmrl_port`: every instance prints a red "Unknown variable: tmrl_port" at
+  start-up, yet launched instances listen on the port from their
+  `/configstring` (checked on 5 instances). TMI also saves `tmrl_port` in
+  `builtin.txt` (last value set); what a game started by hand, without a
+  configstring, ends up with is unverified (8478 default or the saved value).
+- Screenshots of game windows for debugging: PrintWindow with flag 2
+  (PW_RENDERFULLCONTENT) after SetProcessDPIAware works on TMNF windows, even
+  covered ones; the TMI console (` key) shows the bridge's log lines.
+- Plugins in `Documents/TMInterface/Plugins` load automatically (recursively).
+- The env sends `set unfocused_fps_limit false`, `set skip_map_load_screens
+  true`, `set autorewind false`. TMI persists settings in `builtin.txt`.
+
+### Replay (.Replay.Gbx) format, as decoded in `replay.py`
+- Header class 0x03093000; header chunk 0x03093000 = version, lookback
+  strings (uid, environment, author), time, nickname, login.
+- Body is LZO1X (pure-Python decompressor in `replay.py`; no python-lzo).
+  Body chunk 0x03093002 = embedded map Gbx whose XML header has the name and
+  medal times.
+- The ghost's sample chunk 0x0303F005 (0x0303F006 has an extra u32) is found
+  by scanning for its id and validating: zlib-inflates to the declared size and
+  starts with 0x0A02B000 (CSceneVehicleCar). Record layout: 6×u32 header
+  (class, 1, 0, period=100 ms, 9, data size), sample data, then u32 count,
+  first offset, sample size (61 bytes).
+- Sample: `<3f` position, u16 angle, i16 axis heading, i16 axis pitch, i16
+  speed (m/s = exp(s/1000); −32768 = 0; verified to 0.05% against finite
+  differences), then i8 velocity heading/pitch, which are **not** world-frame
+  (unused).
+- Sample i is taken to be race time i × 100 ms (kinematics of the first
+  samples support it). The ghost keeps recording ~3 s past the finish, so the
+  trajectory is cut at the finish time.
+- Skippable chunks (id, "PIKS", size, payload): 0x03092005 race time,
+  0x03092008 respawns, 0x0309200B checkpoints (count, then (time, ?) pairs).
+- The path between samples is a cubic Hermite spline with speed-scaled
+  tangents; its arc length matches integrated speed within 0.02% on the example.
+- `Example_replay.gbx` (repo root, untracked): A01-Race, uid
+  `BeySZdnfuSh4nHY5xztiXLmlrXe`, 23.77 s, no respawns. Medals: bronze 38.03,
+  silver 29.19, gold 25.87, author 24.54 s. Line: 2210 m, 4421 points.
+
+### Map (.Challenge.Gbx) format and block coordinates (checked 2026-10-30)
+- Class 0x03043000. A TMNF map holds **no ghost or author run**, only the
+  author time (CGameCtnChallengeParameters chunk 0x0305B004). The validation
+  run is saved separately: `Tracks/Replays/Autosaves/<login>_<map>.Replay.gbx`.
+- Body chunks in order: 0x0304300D (vehicle ident), 0x03043011 (node
+  CGameCtnCollectorList 0x0301B000 = block stock, node
+  CGameCtnChallengeParameters 0x0305B000, u32 kind), skippables 017/018/019/01C,
+  then **0x0304301F = block list**: ident (uid, env, author), map name,
+  decoration ident, size (3 u32), need_unlock, version, block count, then per
+  block lookback name, u8 dir, u8 x, y, z, u32 flags. As in GBX.NET, unseen
+  in our two maps: flags 0xFFFFFFFF = entry not counted; 0x8000 = an author
+  string and skin node follow; 0x100000 = a waypoint node follows.
+- The lookback string table is shared across the whole body, nested nodes
+  included (block names are first defined in the block stock, then referenced
+  by index in 0x0304301F); the lookback version (3) is read once, in 0x0304300D.
+- Block (x, y, z) covers world x in [32x, 32x+32], z in [32z, 32z+32], base
+  height 8y; multi-block pieces use the minimum corner. Driving direction of
+  a road block: dir 0 = +z, 1 = -x, 2 = -z, 3 = +x (A01 ghost and toy90 run).
+- Car height (`sim` position y) above the block base: ~1.36 m on ground-level
+  road (y=1, flag 0x1000; ~1.0 m on the grass beside it), ~2.0 m on A01's
+  elevated road, ~8.0 m on StadiumCircuit/Platform blocks.
+- The car spawns 11.2 m into the StartLine block, on its center; the finish
+  triggers when the car's position is ~9 m into the FinishLine block (both
+  on A01 and toy90).
+
+## Testing
+
+`python -m pytest`: 69 tests, ~9 s, no game needed; `python -m pytest -m slow`
+adds an ES run that must learn to finish the fake track (~35 s). With the new
+reward, noise and boost all on, the same run's center finishes from
+generation 12 (the boost never fires there: same_actions stays below 30%).
+The fake game applies `C_SET_STEER` when neither binary key is held (its
+own rule) and records the values in `steer_commands`.
+`tests/fake_game.py` is
+a threaded fake plugin with a kinematic car on an L-shaped track (150 m
+straight, 90° left turn of radius 40 m, 150 m straight) that follows
+geometry.py's conventions. `tests/test_replay.py` builds synthetic replays
+byte by byte (with literal-only LZO streams). One test reads
+`Example_replay.gbx` and is skipped if the file is absent.
+
+## Conventions
+
+- Match the surrounding code: type hints, `from __future__ import
+  annotations`, frozen dataclasses (`EnvConfig`, `CarState`), `logging` in
+  library code, `print` only in tools.
+- Configs are YAML whose keys are exactly `EnvConfig` (or `ESConfig`) fields;
+  unknown keys raise. Relative paths are resolved against the working
+  directory (repo root).
+- Plan constraints: Windows only (no Wine/HPC); throughput is bounded by the
+  game and CPU, not the GPU; watch replays for reward hacking.

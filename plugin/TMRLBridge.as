@@ -84,7 +84,9 @@ void DropClient()
     helloPending = false;
     finishTime = -1;
 
-    // Release the controls so the car does not keep driving on its own.
+    // Release the controls so the car does not keep driving on its own, and
+    // return to normal speed: an unattended race at 10-30x keeps the game too
+    // busy to answer Windows, which then marks the window "Not Responding".
     auto@ sim = GetSimulationManager();
     if (sim.InRace) {
         sim.SetInputState(InputType::Left, 0);
@@ -92,6 +94,7 @@ void DropClient()
         sim.SetInputState(InputType::Up, 0);
         sim.SetInputState(InputType::Down, 0);
     }
+    sim.SetSpeed(1.0f);
     log("TMRL Bridge: client disconnected");
 }
 

@@ -4,6 +4,7 @@ from enum import IntEnum
 
 PROTOCOL_VERSION = 1
 DEFAULT_PORT = 8478
+STEER_FULL = 65536  # C_SET_STEER range is [-STEER_FULL, STEER_FULL], negative = left (TMInterface)
 
 
 class Msg(IntEnum):

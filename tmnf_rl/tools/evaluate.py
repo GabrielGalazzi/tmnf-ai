@@ -5,7 +5,8 @@
     python -m tmnf_rl.tools.evaluate runs/<run>/best.npz --export-inputs best.txt
 
 The clean run starts from the race start exactly as in training, so it ends
-the same way every time (and should match the episode recorded in training).
+the same way every time (and should match the episode recorded in training:
+with first_steer_noise it reuses that episode's seed, else --seed).
 --perturbed N adds N runs that open with a short random action sequence
 before the policy takes over: a policy that only memorized one trajectory
 falls apart there. --export-inputs writes the clean run as a TMInterface
@@ -60,8 +61,10 @@ def main() -> None:
     origin = f", generation {policy.meta['generation']}" if "generation" in policy.meta else ""
     print(f"{args.policy}: {policy.spec.n_params} parameters{origin}, env config {config_path}")
 
-    clean = run_episode(env, policy)
-    print(f"clean start: {clean.summary()}, return {clean.total_reward:.2f}, {clean.steps} steps")
+    seed = (recorded or {}).get("seed")
+    clean = run_episode(env, policy, seed=args.seed if seed is None else seed)
+    offset = f" (steer offset {env.first_steer_offset:+d})" if env.first_steer_offset is not None else ""
+    print(f"clean start{offset}: {clean.summary()}, return {clean.total_reward:.2f}, {clean.steps} steps")
     if recorded:
         same = recorded["total_reward"] == clean.total_reward and tuple(recorded["actions"]) == clean.actions
         print("  identical to the episode recorded in training" if same else
@@ -72,13 +75,15 @@ def main() -> None:
         args.export_inputs.parent.mkdir(parents=True, exist_ok=True)
         args.export_inputs.write_text(tmi_input_script(clean.actions, cfg.step_ms, args.offset_ms))
         print(f"inputs written to {args.export_inputs} (copy to Documents/TMInterface/Scripts, then `load` it)")
+        if env.first_steer_offset:
+            print("  the script leaves out the first step's analog steering offset, so the replay may drift")
 
     if args.perturbed:
         rng = np.random.default_rng(args.seed)
         laps = []
         for k in range(args.perturbed):
             n = int(rng.integers(1, args.prefix_steps + 1))
-            r = run_episode(env, policy, prefix=random_actions(n, seed=args.seed + 1 + k))
+            r = run_episode(env, policy, prefix=random_actions(n, seed=args.seed + 1 + k), seed=args.seed + 1 + k)
             if r.finished:
                 laps.append(r.finish_time_ms / 1000)
             print(f"  perturbed {k + 1:>3}: {n:>3} random steps, then {r.summary()}")

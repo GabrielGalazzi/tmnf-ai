@@ -2,7 +2,8 @@
 
 The game is deterministic and so are the learned policies (argmax over
 logits), so an episode from a given start state always ends the same way and
-one episode per policy is an exact score.
+one episode per policy is an exact score. The env's first_steer_noise makes
+the start differ between episodes; the same seed gives the same episode.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ class EpisodeResult:
     progress: float  # fraction of the center line reached when the episode ended
     reason: str  # finished, off_track, no_progress, left_race or time_limit
     actions: tuple[int, ...]
+    seed: int | None = None  # passed to env.reset (draws the env's first_steer_noise)
     # Wall-clock measurements, left out of comparisons: equal results mean equal episodes.
     real_s: float = field(default=0.0, compare=False)
     timing_anomalies: int = field(default=0, compare=False)
@@ -39,7 +41,11 @@ class EpisodeResult:
 
 
 def run_episode(
-    env: TMNFEnv, policy: Policy, prefix: Sequence[int] = (), options: dict | None = None
+    env: TMNFEnv,
+    policy: Policy,
+    prefix: Sequence[int] = (),
+    options: dict | None = None,
+    seed: int | None = None,
 ) -> EpisodeResult:
     """Runs one episode from the env's start state (or options["start_state"]).
 
@@ -48,7 +54,7 @@ def run_episode(
     """
     t0 = time.perf_counter()
     anomalies = env.timing_anomalies
-    obs, info = env.reset(options=options)
+    obs, info = env.reset(seed=seed, options=options)
     actions: list[int] = []
     total = 0.0
     while True:
@@ -66,6 +72,7 @@ def run_episode(
         progress=float(info["progress"]),
         reason=str(info["reason"]),
         actions=tuple(actions),
+        seed=seed,
         real_s=time.perf_counter() - t0,
         timing_anomalies=env.timing_anomalies - anomalies,
     )

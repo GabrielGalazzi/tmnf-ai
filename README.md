@@ -85,6 +85,9 @@ Run everything from the repository root.
    python -m tmnf_rl.tools.check_determinism --config configs/toy90.yaml
    ```
 
+   With `--noise` it checks instead that the first-step steering offset
+   (`first_steer_noise`, see Phase 1) changes the run.
+
 5. **Drive a lap with the hand-written controller** (the Phase 0 exit test):
 
    ```powershell
@@ -110,8 +113,11 @@ Run everything from the repository root.
    python -m tmnf_rl.tools.benchmark --config configs/toy90.yaml --ports 8478 8479 8480 8481
    ```
 
-   Extra instances need `autologin` in the config (or `set autologin <profile>`
-   in their consoles) to get past the profile screen unattended.
+   Run the game windowed (a minimized game stops), and set `autologin` in the
+   config (`"1"` = first profile in the list). Without it every new instance
+   stops at TMInterface's "Stay offline" notice and never loads the map.
+   TMInterface reads `autologin` at start-up from `builtin.txt`, so it takes
+   effect from the launch after the trainer first sets it.
 
 ## Phase 1: evolution strategies
 
@@ -125,7 +131,18 @@ how fast a generation will be.
 The policy is a small MLP (45 → 64 → 64 → 9, 7689 weights, tanh) in numpy.
 It takes the argmax of its outputs, so a policy plays the same way every time,
 and since the game is deterministic too, one episode per candidate gives an
-exact score. The score is the episode return.
+exact score. The score is the episode return. To keep the episodes from all
+replaying one path, the env adds a random offset of up to ±0.009 % of full
+lock to the first step's steering (`first_steer_noise`). All candidates of a
+generation share one offset, so their scores stay comparable, and every
+generation draws a new one.
+
+The reward is 0.1 per metre of progress along the center line, −0.01 per
+step, −0.05 per step at 20 m from the line (scaled down closer to it), and a
+finish bonus. If the car stops making progress, the penalties of the stall
+are given back when the episode ends. Without these two, driving straight off
+the track at the turn earned progress for distance covered while leaving the
+line, and it cost less than turning or braking and then stopping.
 
 1. **Train with OpenAI-ES** (mirrored Gaussian perturbations, centered ranks,
    Adam; population 48):
@@ -141,11 +158,15 @@ exact score. The score is the episode return.
    track used by the tests:
 
    ```
-   gen 15/40 | return max 55.16 mean 36.09 | finished 16/32 | center 55.07 (finished in 8.56 s) | best lap 8.41 s | 2.5 s, 1890 steps/s, eta 0m37s
+   gen 14/60 | return max 54.41 mean 37.78 | finished 20/32 | same actions 3% | sigma 0.02 | center 54.22 (finished in 8.52 s) | best lap 8.34 s | 2.7 s, 1799 steps/s, eta 1m37s
    ```
 
    `center` is the unperturbed policy, the one ES actually converges to;
-   "finished" counts the population members that finished.
+   "finished" counts the population members that finished. `same actions` is
+   the share of candidates that drove exactly alike. When it reaches 50 %, the
+   mutations no longer change what the car does, and `sigma` (the mutation
+   strength) grows 1.5× per generation up to `sigma_max`, then shrinks back
+   once the candidates differ again.
 
 2. **Stop and resume at will.** The state is saved after every generation:
 

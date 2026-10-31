@@ -1,7 +1,9 @@
 """Scores parameter vectors on one or more game instances.
 
-A job is one episode of the MLP policy from the start state. Episodes are
-deterministic, so every candidate is evaluated exactly once. With several
+A job is one episode of the MLP policy from the start state, with an
+optional seed for env.reset (it draws the env's first_steer_noise). Episodes
+are deterministic for a given seed, so every candidate is evaluated exactly
+once. With several
 instances each one gets its own worker process, and jobs go to whichever
 worker is free next, since episodes differ in length (a crash ends one early).
 """
@@ -29,21 +31,23 @@ log = logging.getLogger(__name__)
 class Evaluator(Protocol):
     n_instances: int
 
-    def evaluate(self, params: Sequence[np.ndarray]) -> list[EpisodeResult]:
-        """One episode per parameter vector, results in the same order."""
+    def evaluate(self, params: Sequence[np.ndarray], seeds: Sequence[int | None] | None = None) -> list[EpisodeResult]:
+        """One episode per parameter vector (and seed), results in the same order."""
 
-    def evaluate_on_all(self, params: np.ndarray) -> list[EpisodeResult]:
-        """The same parameters once on every instance, to check that they agree."""
+    def evaluate_on_all(self, params: np.ndarray, seed: int | None = None) -> list[EpisodeResult]:
+        """The same parameters and seed once on every instance, to check that they agree."""
 
     def close(self) -> None: ...
 
 
-def score(env: TMNFEnv, spec: MLPSpec, params: np.ndarray, retries: int = 2) -> EpisodeResult:
+def score(
+    env: TMNFEnv, spec: MLPSpec, params: np.ndarray, seed: int | None = None, retries: int = 2
+) -> EpisodeResult:
     """One episode; retried after a lost connection (the env reconnects on reset)."""
     policy = MLPPolicy(spec, params)
     for attempt in range(retries + 1):
         try:
-            return run_episode(env, policy)
+            return run_episode(env, policy, seed=seed)
         except TMIError as err:
             if attempt == retries:
                 raise
@@ -59,11 +63,12 @@ class SerialEvaluator:
         self.spec = spec
         self.n_instances = 1
 
-    def evaluate(self, params: Sequence[np.ndarray]) -> list[EpisodeResult]:
-        return [score(self.env, self.spec, p) for p in params]
+    def evaluate(self, params: Sequence[np.ndarray], seeds: Sequence[int | None] | None = None) -> list[EpisodeResult]:
+        seeds = _job_seeds(params, seeds)
+        return [score(self.env, self.spec, p, seed) for p, seed in zip(params, seeds)]
 
-    def evaluate_on_all(self, params: np.ndarray) -> list[EpisodeResult]:
-        return self.evaluate([params])
+    def evaluate_on_all(self, params: np.ndarray, seed: int | None = None) -> list[EpisodeResult]:
+        return self.evaluate([params], [seed])
 
     def close(self) -> None:
         self.env.close()
@@ -88,9 +93,9 @@ def _worker(conn: Connection, config: EnvConfig, spec: MLPSpec, log_level: int) 
             job = conn.recv()
             if job is None:
                 break
-            job_id, params = job
+            job_id, params, seed = job
             try:
-                conn.send((job_id, score(env, spec, params), None))
+                conn.send((job_id, score(env, spec, params, seed), None))
             except Exception:
                 conn.send((job_id, None, traceback.format_exc()))
     except (EOFError, OSError):
@@ -125,7 +130,8 @@ class ParallelEvaluator:
             self._conns.append(parent)
             self._procs.append(proc)
 
-    def evaluate(self, params: Sequence[np.ndarray]) -> list[EpisodeResult]:
+    def evaluate(self, params: Sequence[np.ndarray], seeds: Sequence[int | None] | None = None) -> list[EpisodeResult]:
+        seeds = _job_seeds(params, seeds)
         results: list[EpisodeResult | None] = [None] * len(params)
         todo = list(range(len(params)))[::-1]
         busy: dict[Connection, int] = {}
@@ -133,7 +139,7 @@ class ParallelEvaluator:
         def feed(conn: Connection) -> None:
             if todo:
                 job = todo.pop()
-                self._send(conn, (job, params[job]))
+                self._send(conn, (job, params[job], seeds[job]))
                 busy[conn] = job
 
         for conn in self._conns:
@@ -149,9 +155,9 @@ class ParallelEvaluator:
                 feed(conn)
         return results
 
-    def evaluate_on_all(self, params: np.ndarray) -> list[EpisodeResult]:
+    def evaluate_on_all(self, params: np.ndarray, seed: int | None = None) -> list[EpisodeResult]:
         for conn in self._conns:
-            self._send(conn, (0, params))
+            self._send(conn, (0, params, seed))
         return [self._receive(conn)[1] for conn in self._conns]
 
     def close(self) -> None:
@@ -174,7 +180,7 @@ class ParallelEvaluator:
     def __exit__(self, *exc) -> None:
         self.close()
 
-    def _send(self, conn: Connection, job: tuple[int, np.ndarray]) -> None:
+    def _send(self, conn: Connection, job: tuple[int, np.ndarray, int | None]) -> None:
         try:
             conn.send(job)
         except OSError:
@@ -194,6 +200,14 @@ class ParallelEvaluator:
         for proc, port in zip(self._procs, self.ports):
             if not proc.is_alive():
                 raise RuntimeError(f"the worker for port {port} died (exit code {proc.exitcode})")
+
+
+def _job_seeds(params: Sequence[np.ndarray], seeds: Sequence[int | None] | None) -> list[int | None]:
+    if seeds is None:
+        return [None] * len(params)
+    if len(seeds) != len(params):
+        raise ValueError(f"{len(params)} parameter vectors but {len(seeds)} seeds")
+    return list(seeds)
 
 
 def make_evaluator(config: EnvConfig, spec: MLPSpec, ports: Sequence[int] | None = None) -> Evaluator:

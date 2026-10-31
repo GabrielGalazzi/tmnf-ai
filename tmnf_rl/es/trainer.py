@@ -1,8 +1,10 @@
 """Phase 1 training loop: evolution strategies over the MLP policy.
 
 Each generation the optimizer proposes `population` parameter vectors, one
-episode scores each, and the scores update the search distribution. Everything
-needed to continue is saved after every generation.
+episode scores each, and the scores update the search distribution. All the
+episodes of a generation share one seed (the env's first_steer_noise), so the
+candidates are compared on the same start while each generation gets a new
+one. Everything needed to continue is saved after every generation.
 
 Run directory:
     es_config.yaml, env_config.yaml   the configs as used
@@ -22,6 +24,8 @@ import math
 import os
 import pickle
 import time
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -110,9 +114,26 @@ def _plain(value):
 # ---------------------------------------------------------------------- training
 
 
-def check_instances_agree(evaluator: Evaluator, params: np.ndarray) -> bool:
+def episode_seed(cfg: ESConfig, generation: int) -> int:
+    """The env seed of every episode in a generation (a function of the run's seed, so resuming is exact)."""
+    return int(np.random.SeedSequence([cfg.seed, generation]).generate_state(1)[0])
+
+
+def same_actions_fraction(results: Sequence[EpisodeResult]) -> float:
+    """Share of the episodes that played the most common action sequence: 1 = every candidate drove alike."""
+    return max(Counter(r.actions for r in results).values()) / len(results)
+
+
+def adapt_sigma(cfg: ESConfig, sigma: float, same_actions: float) -> float:
+    """OpenAI-ES mutation strength for the next generation (see ESConfig.sigma_max)."""
+    if same_actions >= cfg.stall_fraction:
+        return min(cfg.sigma_max, sigma * cfg.sigma_growth)
+    return max(cfg.sigma, sigma / cfg.sigma_growth)
+
+
+def check_instances_agree(evaluator: Evaluator, params: np.ndarray, seed: int | None = None) -> bool:
     """Scores are only comparable if every game instance plays a policy identically."""
-    results = evaluator.evaluate_on_all(params)
+    results = evaluator.evaluate_on_all(params, seed)
     if all(r == results[0] for r in results[1:]):
         log.info("all %d game instances agree on the initial policy (%s)", len(results), results[0].summary())
         return True
@@ -128,7 +149,7 @@ def train(cfg: ESConfig, run_dir: Path, state: TrainState, evaluator: Evaluator)
     """Runs generations up to cfg.generations or the stop criterion, updating state in place."""
     opt = state.optimizer
     if state.generation == 0 and evaluator.n_instances > 1:
-        check_instances_agree(evaluator, opt.center)
+        check_instances_agree(evaluator, opt.center, episode_seed(cfg, 0))
 
     while state.generation < cfg.generations:
         g = state.generation
@@ -137,9 +158,12 @@ def train(cfg: ESConfig, run_dir: Path, state: TrainState, evaluator: Evaluator)
         center = opt.center.copy()
         with_center = cfg.eval_center_every > 0 and g % cfg.eval_center_every == 0
         jobs = [*candidates, center] if with_center else list(candidates)
-        results = evaluator.evaluate(jobs)
+        results = evaluator.evaluate(jobs, [episode_seed(cfg, g)] * len(jobs))
         fitness = np.array([r.total_reward for r in results[: len(candidates)]])
         stats = opt.tell(fitness)
+        same = same_actions_fraction(results[: len(candidates)])
+        if cfg.algorithm == "openai_es" and cfg.sigma_max:
+            opt.sigma = adapt_sigma(cfg, opt.sigma, same)
         elapsed = time.perf_counter() - t0
         center_result = results[-1] if with_center else None
 
@@ -162,9 +186,9 @@ def train(cfg: ESConfig, run_dir: Path, state: TrainState, evaluator: Evaluator)
             state.finish_streak = state.finish_streak + 1 if center_result.finished else 0
 
         state.generation += 1
-        _append_csv(run_dir / "log.csv", _log_row(g, state, fitness, results, center_result, elapsed, stats))
+        _append_csv(run_dir / "log.csv", _log_row(g, state, fitness, results, center_result, elapsed, same, stats))
         save_state(run_dir, state)
-        log.info(_progress_line(cfg, state, fitness, results, center_result, elapsed))
+        log.info(_progress_line(cfg, state, fitness, results, center_result, elapsed, same, stats))
 
         if cfg.stop_after_finishes and state.finish_streak >= cfg.stop_after_finishes:
             log.info("the center policy finished %d evaluations in a row: stopping", state.finish_streak)
@@ -192,6 +216,7 @@ def _log_row(
     results: list[EpisodeResult],
     center: EpisodeResult | None,
     elapsed: float,
+    same_actions: float,
     stats: dict[str, float],
 ) -> dict:
     population = results[: len(fitness)]
@@ -210,6 +235,7 @@ def _log_row(
         "return_min": round(float(fitness.min()), 4),
         "finished": len(laps),
         "lap_min_ms": min(laps) if laps else "",
+        "same_actions": round(same_actions, 3),
         "center_return": round(center.total_reward, 4) if center else "",
         "center_finished": int(center.finished) if center else "",
         "center_lap_ms": center.finish_time_ms if center and center.finished else "",
@@ -223,8 +249,13 @@ def _log_row(
 
 def _append_csv(path: Path, row: dict) -> None:
     new = not path.exists() or path.stat().st_size == 0
+    if new:
+        fieldnames = list(row)
+    else:  # keep the existing columns, e.g. in a run started by an older version
+        with path.open(newline="") as f:
+            fieldnames = next(csv.reader(f))
     with path.open("a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(row))
+        writer = csv.DictWriter(f, fieldnames=fieldnames, restval="", extrasaction="ignore")
         if new:
             writer.writeheader()
         writer.writerow(row)
@@ -237,13 +268,18 @@ def _progress_line(
     results: list[EpisodeResult],
     center: EpisodeResult | None,
     elapsed: float,
+    same_actions: float,
+    stats: dict[str, float],
 ) -> str:
     finished = sum(r.finished for r in results[: len(fitness)])
     parts = [
         f"gen {state.generation - 1}/{cfg.generations}",
         f"return max {fitness.max():.2f} mean {fitness.mean():.2f}",
         f"finished {finished}/{len(fitness)}",
+        f"same actions {same_actions:.0%}",
     ]
+    if cfg.algorithm == "openai_es" and cfg.sigma_max:
+        parts.append(f"sigma {stats['sigma']:.3g}")
     if center is not None:
         parts.append(f"center {center.total_reward:.2f} ({center.summary()})")
     if state.best_lap_ms is not None:

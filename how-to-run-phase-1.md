@@ -50,16 +50,16 @@ Time estimate:
 
 The trainer can load the map by itself in extra game instances, using `map`
 in [configs/toy90.yaml](configs/toy90.yaml). TMInterface resolves that path
-relative to `Documents\TrackMania\Tracks`, so the config says:
+relative to `Documents\TrackMania\Tracks\Challenges` (checked on this
+machine), so the config says:
 
 ```yaml
-map: "Challenges/My Challenges/90 degree test track.Challenge.Gbx"
+map: "My Challenges/90 degree test track.Challenge.Gbx"
 ```
 
 Check it in the TMInterface console, which autocompletes track names. Type
-`map Challenges/My Challenges/90` and press **Tab**: it should complete the
-rest of the name. If nothing completes, try `map My Challenges/90` and Tab.
-Then press Enter on the completed command and see whether the map loads.
+`map My Challenges/90` and press **Tab**: it should complete the rest of the
+name. Then press Enter on the completed command and see whether the map loads.
 
 - If the completed path differs from the config, copy the completed path into
   `configs/toy90.yaml`.
@@ -88,6 +88,10 @@ check should print `[PASS]`, ending with `all checks passed`.
 | `the replay is bit-identical` | Stop here: ES assumes the game is deterministic. Note what the probe printed before going on. |
 
 ## 4. Record the center line
+
+**For the 90 degree test track this step is done:** `maps/toy90.npy` already
+holds the line of the author run (see `maps/toy90.json`). Skip to step 5
+unless you change the map. The rest of this section is for other maps.
 
 The center line is the reference for progress (the reward), the lookahead
 points the policy sees, and the off-track check. Record it by driving one lap
@@ -127,6 +131,25 @@ It plays the same random inputs three times from the start state and compares
 the trajectories. Expect `identical` for every run and `deterministic` at the
 end. ES relies on this: one episode per candidate is only an exact score if
 the game replays exactly.
+
+Training adds a tiny random offset to the steering of each episode's first
+step (`first_steer_noise: 0.00009` in `configs/toy90.yaml`: ±0.009 % of full
+lock, at most 5 of TMInterface's 65536 steering units), so that episodes do
+not all replay the same way. The check above turns it off. To see whether the
+offset reaches the game:
+
+```powershell
+python -m tmnf_rl.tools.check_determinism --config configs/toy90.yaml --noise --runs 6
+```
+
+Each run now draws an offset, printed as `(steer offset +3)`. Expect runs with
+another offset than run 1 to be `DIFFERENT`, runs with the same offset to be
+`identical`, and at the end `the noise changes the trajectory, and equal
+offsets replay exactly`. If it prints `UNEXPECTED` because a different offset
+gave the same run, the game ignores an analog input that small while the car
+is still standing: training still works, but its episodes replay exactly
+again. A larger offset would be needed then, for example
+`first_steer_noise: 0.001` (±65 units); check again after changing it.
 
 ## 6. Drive a lap with the hand-written controller
 
@@ -170,18 +193,36 @@ env_overrides:
 
 ## 8. Start more game instances
 
-Keep your first game (port 8478) running and start three more on ports 8479,
-8480 and 8481:
+**First, switch the game to windowed mode.** A full-screen TMNF minimizes as
+soon as you alt-tab away, and a minimized game stops running: the trainer then
+waits on it, times out and retries forever. Run `TmForeverLauncher.exe` (in the
+game's Steam folder), untick **Fullscreen**, pick a small **Windowed
+Resolution** (640x480 is plenty and saves GPU), and save. Every instance reads
+the same setting. Never minimize a game window while training; leaving it
+behind other windows is fine.
+
+**Second, let the games log in by themselves.** At start-up TMInterface shows
+a notice ("You are currently running the game with TMInterface... click
+'Stay offline'"), and a game sitting on it never loads the map the trainer
+asks for. `autologin: "1"` in [configs/toy90.yaml](configs/toy90.yaml) logs
+into the first profile in the list and skips the notice. TMInterface only
+reads it at start-up, from `Documents\TMInterface\builtin.txt`, where the
+trainer saves it. So on the very first launch after setting it, click
+**Stay offline** by hand in each window once; from then on games go straight
+to the main menu.
+
+Close any game you started by hand and launch all four with the tool, on
+ports 8478 to 8481:
 
 ```powershell
-python -m tmnf_rl.tools.launch --n 3 --base-port 8479
+python -m tmnf_rl.tools.launch --n 4 --base-port 8478
 ```
 
-In each new window:
-
-1. Pick your profile if it stops at the profile screen.
-2. Leave it in the menus: the trainer loads the map through the path from
-   step 2. If step 2 did not work, load the toy map by hand.
+Launched games always listen on the port they were given. A game started by
+hand gets no port from the launcher, so check the `TMRL Bridge: listening on`
+line in its console (` key) before using it. The red `Unknown variable:
+tmrl_port` line above it is harmless. Leave the new windows in the main menu:
+the trainer loads the map through the path from step 2.
 
 Then check all four together:
 
@@ -234,7 +275,7 @@ the others.
 Then you get one line per generation:
 
 ```
-gen 15/500 | return max 41.23 mean 21.30 | finished 9/48 | center 41.01 (finished in 7.84 s) | best lap 7.52 s | 9.1 s, 760 steps/s, eta 1h13m
+gen 15/500 | return max 40.23 mean 20.30 | finished 9/48 | same actions 8% | sigma 0.02 | center 40.01 (finished in 7.84 s) | best lap 7.52 s | 9.1 s, 760 steps/s, eta 1h13m
 ```
 
 (That line is made up to show the format; your numbers will differ.) The parts are:
@@ -242,14 +283,32 @@ gen 15/500 | return max 41.23 mean 21.30 | finished 9/48 | center 41.01 (finishe
 - `return max / mean`: scores of this generation's 48 candidates. A score is
   the episode's total reward.
 - `finished 9/48`: how many candidates reached the finish.
+- `same actions`: the share of candidates that drove exactly the same inputs
+  as the most common one. Near 100 % means the mutations have become too
+  small to change what the car does, so the population has stopped exploring.
+- `sigma`: the mutation strength (the noise added to every weight of every
+  candidate). It starts at `sigma` (0.02). Each generation where
+  `same actions` is 50 % or more, it grows 1.5× up to `sigma_max` (0.2);
+  otherwise it shrinks back toward 0.02. These are settings in
+  `configs/es_toy90.yaml`.
 - `center`: the unperturbed policy. This is the one ES converges to and the
   one that matters.
 - `best lap`: the fastest finish of any episode so far.
 
+All candidates of a generation start with the same steering offset (step 5),
+so they are compared on equal terms. Each generation gets a new offset.
+
 **Reading the scores:**
-- A car that never moves scores −0.41: 2 s with no progress at −0.01 per step.
-- A finish scores about `0.1 × line length + 10 + 0.5 × (30 − lap time) − 0.01 × steps`.
-  For example, a 215 m line and a 7.8 s lap give 21.5 + 10 + 11.1 − 1.6 ≈ 41.
+- A car that never moves scores 0.00: once it stops making progress, the
+  per-step penalties of the stall are given back (`refund_stall_penalties`).
+  So a crash that ends in a stop costs no more than leaving the track.
+- Each step costs 0.01, plus up to 0.05 for distance from the center line
+  (`center_distance_penalty`, the full 0.05 at 20 m off). Driving straight on
+  at full throttle into the turn scores about 9: it gets 109 m down the line
+  before it is 20 m off and the episode ends.
+- A finish scores about `0.1 × line length + 10 + 0.5 × (30 − lap time) − 0.01 × steps`,
+  minus about 1 for staying within a few metres of the line. For example, a
+  215 m line and a 7.8 s lap give 21.5 + 10 + 11.1 − 1.6 − 1 ≈ 40.
 - A big jump in `return max` usually means the first candidate reached the
   finish.
 
@@ -303,7 +362,7 @@ What each run directory holds:
 
 | File | Content |
 |---|---|
-| `log.csv` | One row per generation: returns, finishes, lap times, env steps, wall time, optimizer statistics. Opens in Excel. |
+| `log.csv` | One row per generation: returns, finishes, lap times, `same_actions`, `sigma`, env steps, wall time, optimizer statistics. Opens in Excel. |
 | `best.npz` | The best episode so far: its policy, result and actions. |
 | `center.npz` | The latest unperturbed policy. |
 | `center_g0025.npz`, ... | A copy of the center every 25 generations. |
@@ -323,8 +382,9 @@ a free instance.
 python -m tmnf_rl.tools.evaluate runs/es_toy90-20261030-201500/best.npz --speed 1
 ```
 
-It should print `identical to the episode recorded in training`. Things to
-look out for:
+It should print `identical to the episode recorded in training`: the clean
+run reuses that episode's steering offset (shown as `steer offset +3`).
+Things to look out for:
 - **Cutting across the inside of the turn off the road:** the off-track limit
   is 20 m from the center line, which may allow it. If that happens, lower
   `max_center_distance_m` in `configs/toy90.yaml` (e.g. to 10) and start a
@@ -393,10 +453,13 @@ numbers are also the baseline for the Phase 2 comparison with PPO.
 |---|---|
 | `could not connect to the TMRL Bridge on 127.0.0.1:8478` | The game is not running, the plugin is not loaded, or it is on another port. Check the console message from step 1. |
 | `could not listen on port 8478 (already in use?)` in a game console | Two instances want the same port. Close the extra one and launch with another `--base-port`. |
-| Warning: `center line ... was recorded on 'X' but the game is on 'Y'` | The wrong map is loaded. Load the toy map, or record the center line again. |
-| A tool waits forever on an extra instance | It is at the profile screen or in the menus without the map. Pick the profile and load the map by hand. |
+| Warning: `center line ... was recorded on 'X' but the game is on 'Y'` | The wrong map is loaded. Load the toy map, or record the center line again. If X is an old name of the same map (a replay recorded before you saved it under its name), put the map's real name and uid in the line's `.json` instead. |
+| A tool waits forever on an extra instance; its console shows `The map was successfully queued` but the map never opens | The game is stuck on TMInterface's "Stay offline" notice. Click **Stay offline**, and set `autologin` (step 8) so new instances skip it. |
+| Game windows show "Not Responding" | While a tool runs, the games are busy waiting on Python in lockstep: that is normal, so leave them alone. Once the tool exits they should recover within seconds. If one stays frozen for about a minute after a run, its plugin is outdated: rerun `python -m tmnf_rl.tools.install_plugin`. |
+| `episode failed on port N (lost connection ...: timed out); retrying`, again and again | That game window is minimized (a full-screen game minimizes on alt-tab), so the game is frozen. Stop with Ctrl+C, switch to windowed mode (step 8), restart the games and start a new run. |
 | `the game instances disagree on the same policy` | One instance has a different map or settings. Make all of them identical, then start a new run. |
-| Every candidate scores −0.41 for many generations | Nothing moves: no candidate accelerates. Check that `drive_baseline` (step 6) works. If it does, start a new run with a larger `sigma` (e.g. 0.05) in `configs/es_toy90.yaml`. |
+| Every candidate scores 0.00 for many generations | Nothing moves: no candidate accelerates. Check that `drive_baseline` (step 6) works. If it does, start a new run with a larger `sigma` (e.g. 0.05) in `configs/es_toy90.yaml`. |
+| The center keeps driving the same failure (e.g. full throttle off the track at the turn) and `same actions` stays near 100 % | The population has stopped exploring. `sigma` should then climb toward `sigma_max` within a few generations. If it sits at `sigma_max` and nothing changes, start a new run with a larger `sigma_max` (e.g. 0.4). |
 | Scores rise and then collapse | Updates are too large. Try `learning_rate: 0.005` in a new run. |
 | `anomalies` above 0 in the benchmark or in `log.csv` (`timing_anomalies`) | Control ticks were not evenly spaced. Lockstep control should rule this out, so treat it as a bug in the bridge: lower the game speed to keep training, and investigate the plugin. |
 | `evaluate` says the episode DIFFERS from training | Another map, a changed config, or a determinism problem. Rerun step 5. |

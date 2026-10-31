@@ -5,7 +5,8 @@ import pytest
 
 from tmnf_rl.env import N_ACTIONS, action_index
 from tmnf_rl.es import ESConfig, MLPPolicy, MLPSpec, OpenAIES, SepCMAES, centered_ranks
-from tmnf_rl.eval import tmi_input_script
+from tmnf_rl.es.trainer import adapt_sigma, episode_seed, same_actions_fraction
+from tmnf_rl.eval import EpisodeResult, tmi_input_script
 
 
 def test_policy_size_matches_the_plan():
@@ -106,6 +107,36 @@ def test_es_config_from_yaml(tmp_path):
     with pytest.raises(ValueError, match="even"):
         ESConfig(env="x.yaml", population=11)
     assert ESConfig(env="x.yaml", algorithm="sep_cmaes", population=11).population == 11
+
+
+def test_mutation_boost():
+    cfg = ESConfig(env="x.yaml", sigma=0.02, sigma_max=0.1, stall_fraction=0.5, sigma_growth=2.0)
+    sigma, history = cfg.sigma, []
+    for same in (0.9, 0.5, 0.75, 1.0, 0.25, 0.1, 0.1, 0.1):
+        sigma = adapt_sigma(cfg, sigma, same)
+        history.append(sigma)
+    assert history == pytest.approx([0.04, 0.08, 0.1, 0.1, 0.05, 0.025, 0.02, 0.02])
+    with pytest.raises(ValueError, match="sigma_max"):
+        ESConfig(env="x.yaml", sigma=0.02, sigma_max=0.01)
+    with pytest.raises(ValueError, match="sigma_growth"):
+        ESConfig(env="x.yaml", sigma_max=0.1, sigma_growth=1.0)
+
+
+def test_same_actions_fraction():
+    def result(*actions):
+        return EpisodeResult(0.0, len(actions), False, None, 0.0, "no_progress", actions)
+
+    assert same_actions_fraction([result(1, 2), result(1, 2), result(1, 3), result(4)]) == 0.5
+    assert same_actions_fraction([result(1), result(2)]) == 0.5
+    assert same_actions_fraction([result(1)] * 3) == 1.0
+
+
+def test_episode_seeds_change_every_generation():
+    cfg = ESConfig(env="x.yaml", seed=0)
+    seeds = [episode_seed(cfg, g) for g in range(50)]
+    assert len(set(seeds)) == 50
+    assert seeds == [episode_seed(cfg, g) for g in range(50)]  # a function of (seed, generation): resumable
+    assert episode_seed(cfg.replace(seed=1), 0) != seeds[0]
 
 
 def test_tmi_input_script():
