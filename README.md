@@ -2,8 +2,9 @@
 
 An attempt to train an AI to beat simple maps in Trackmania Nations Forever.
 The full roadmap is in [tmnf-rl-plan.md](tmnf-rl-plan.md). This repository
-currently covers **Phase 0 (infrastructure)** and **Phase 1 (evolution
-strategies on a toy map)**.
+currently covers **Phase 0 (infrastructure)**, **Phase 1 (evolution
+strategies on a toy map)** and **Phase 2 (PPO on the same map, compared with
+ES)**.
 
 ## How it talks to the game
 
@@ -21,6 +22,7 @@ rewinding to a savestate taken at race time 0, so runs replay exactly.
 ```
 tmnf_rl/env/     bridge client, Gymnasium env, center line, observation, baseline controller
 tmnf_rl/es/      MLP policy, OpenAI-ES, sep-CMA-ES, worker pool, training loop (Phase 1)
+tmnf_rl/ppo/     PPO: rollout workers, actor-critic (torch), training loop (Phase 2)
 tmnf_rl/eval/    episode rollout, input-script export
 tmnf_rl/tools/   command-line tools (below)
 plugin/          TMInterface plugin
@@ -34,9 +36,9 @@ tests/           offline tests against a fake game speaking the same protocol
 Requirements: Windows, TMNF with TMInterface 2.x via TMLoader, Python 3.10+.
 
 ```powershell
-python -m pip install -e ".[dev]"      # numpy, gymnasium, psutil, pyyaml, pytest
+python -m pip install -e ".[dev,ppo]"  # numpy, gymnasium, psutil, pyyaml, pytest; torch, matplotlib
 python -m pytest                        # offline tests, no game needed
-python -m pytest -m slow                # ES learning to drive the fake track (about 30 s)
+python -m pytest -m slow                # ES and PPO learning to drive the fake track (about 40 s)
 python -m tmnf_rl.tools.install_plugin  # copies the plugin to Documents\TMInterface\Plugins
 ```
 
@@ -77,7 +79,9 @@ Run everything from the repository root.
    The replay's ghost is sampled every 100 ms; the line follows it from the
    start to the finish through a spline fitted to the recorded speed. Replays
    with respawns are rejected. `maps/A01-Race.npy` was made this way from
-   `Example_replay.gbx` (a 23.77 s run) and is used by `configs/a01.yaml`.
+   `Example_replay.gbx` (a 23.77 s run). `configs/a01.yaml` uses
+   `maps/A01-Race-ground.npy`, the same line with the final jump lowered onto
+   the road (see `maps/README.md`).
 
 4. **Check determinism:**
 
@@ -208,6 +212,45 @@ latest unperturbed policy) plus a copy every 25 generations, the configs as
 used, and `state.pkl` for resuming. To train on another map, pass
 `--env configs/a01.yaml`. ES settings are the fields of
 [tmnf_rl/es/config.py](tmnf_rl/es/config.py).
+
+## Phase 2: PPO
+
+Step-by-step tutorial, including the comparison with your ES run:
+[how-to-run-phase-2.md](how-to-run-phase-2.md).
+
+Same env config, observations, actions, reward and network as Phase 1, so
+the comparison is fair: the actor is the 45 → 64 → 64 → 9 MLP, and with the
+same seed it starts from the same weights as an ES run. A critic with the
+same hidden layers estimates values. Each iteration every game instance plays
+512 steps of the stochastic policy (actions sampled from the softmax), the
+learner computes GAE advantages (normalized over the batch) and makes 10
+passes of clipped PPO updates. The entropy bonus starts at 0.02 and fades to
+0.002 over the first million steps, so the policy keeps exploring early on.
+Every 5 iterations each instance plays one greedy episode (argmax actions,
+the policy as deployed), the counterpart of the ES center.
+
+1. **Train** (torch on the CPU; the rollout workers run the actor in numpy):
+
+   ```powershell
+   python -m tmnf_rl.tools.train_ppo --config configs/ppo_toy90.yaml --ports 8478 8479 8480 8481
+   python -m tmnf_rl.tools.train_ppo --resume runs/ppo_toy90-20261031-101500            # continue
+   python -m tmnf_rl.tools.train_ppo --resume runs/ppo_toy90-20261031-101500 --total-steps 5000000
+   ```
+
+   The run directory holds `log.csv` (one row per iteration), `best.npz` (the
+   best greedy episode), `policy.npz` plus a copy every 25 iterations, the
+   configs and `state.pt`. The policies use the ES `.npz` format, so
+   `evaluate` works on them unchanged. A resumed run keeps its weights,
+   optimizer and seeds, but the training episodes in progress start over.
+
+2. **Compare with ES** (sample efficiency, wall time, lap times; `--plot`
+   draws the curves):
+
+   ```powershell
+   python -m tmnf_rl.tools.compare_runs runs/es_toy90-20261030-185734 runs/ppo_toy90-20261031-101500 --plot runs/es_vs_ppo.png
+   ```
+
+PPO settings are the fields of [tmnf_rl/ppo/config.py](tmnf_rl/ppo/config.py).
 
 ## Using the environment
 

@@ -114,6 +114,158 @@ def test_off_track_terminates(centerline_path):
         env.close()
 
 
+def test_off_track_waits_for_the_landing(centerline_path):
+    left = action_index("left", "accelerate")
+    with FakeGame() as game:
+        env = make(game, centerline_path, max_center_distance_m=8.0, no_progress_ms=10_000,
+                   off_track_while_airborne=False)
+        env.reset()
+        game.airborne = True
+        for _ in range(200):
+            _, _, terminated, _, info = env.step(left)
+            assert not terminated and info["airborne"]
+            if info["center_distance_m"] > 12.0:
+                break
+        else:
+            pytest.fail("the car never left the line")
+        game.airborne = False
+        _, _, terminated, _, info = env.step(left)
+        assert terminated and info["reason"] == "off_track" and not info["airborne"]
+        env.close()
+
+
+def test_final_jump_reward(centerline_path):
+    straight, left = action_index("straight", "accelerate"), action_index("left", "accelerate")
+    actions = [straight] * 5 + [left] * 3 + [straight] * 32  # a little off the line
+    air = set(range(10, 15)) | set(range(25, 35))
+
+    def episode(game, **overrides):
+        env = make(game, centerline_path, center_distance_penalty=0.05, off_track_while_airborne=False, **overrides)
+        env.reset()
+        steps = []
+        for k, a in enumerate(actions):
+            game.airborne = k in air
+            _, reward, terminated, _, info = env.step(a)
+            assert not terminated
+            state = env.client.last_state
+            steps.append((reward, info, state.position.copy(), state.linear_speed.copy()))
+        game.airborne = False
+        env.close()
+        return steps
+
+    with FakeGame() as game:
+        plain = episode(game)
+        start = plain[20][1]["progress_m"]
+        jump = episode(game, final_jump_from_m=start)
+    finish = fake_centerline().points[-1]
+    for k, ((r0, info, _, _), (r1, _, position, velocity)) in enumerate(zip(plain, jump)):
+        if k in air and info["progress_m"] >= start:
+            toward = (finish - position) / np.linalg.norm(finish - position)
+            expected = 0.1 * float(velocity @ toward) * 0.05 + 0.05 * min(1.0, info["center_distance_m"] / 20.0)
+            assert expected > 0 and info["center_distance_m"] > 0
+            assert r1 - r0 == pytest.approx(expected)
+        else:
+            assert r1 == r0  # on the ground, or airborne before the final jump: proximity still counts
+
+
+def test_landing_bonus(centerline_path):
+    with FakeGame() as game:
+        env = make(game, centerline_path)
+        controller = PursuitController(env.obs_builder)
+        obs, _ = env.reset()
+        actions, progress = [], []
+        while True:
+            actions.append(controller(obs))
+            obs, reward, terminated, truncated, info = env.step(actions[-1])
+            progress.append(info["progress_m"])
+            if terminated or truncated:
+                break
+        assert info["reason"] == "finished" and not info["landing_bonus"]
+        env.close()
+        n = len(actions)  # the last step (index n - 1) finishes
+
+        def episode(air: range, jump_from: int = n - 40) -> tuple[float, dict]:
+            env = make(game, centerline_path, final_jump_from_m=progress[jump_from], landing_bonus=50.0)
+            env.reset()
+            for k, a in enumerate(actions):
+                game.airborne = k in air
+                _, reward, terminated, truncated, info = env.step(a)
+            game.airborne = False
+            env.close()
+            assert info["reason"] == "finished"
+            return reward, info
+
+        last, info = episode(range(n - 30, n - 2))  # 1.4 s in the air, touches down one step before the finish
+        assert info["landing_bonus"] and last == pytest.approx(reward + 50.0)
+        assert episode(range(n - 30, n))[1]["landing_bonus"]  # crosses the line in the air
+        assert not episode(range(n - 30, n - 9))[1]["landing_bonus"]  # lands 350-400 ms before the finish
+        assert not episode(range(n - 12, n - 2))[1]["landing_bonus"]  # only 0.5 s in the air
+        assert not episode(range(n - 30, n - 2), jump_from=n - 20)[1]["landing_bonus"]  # took off before the final jump
+
+    with pytest.raises(ValueError, match="final_jump_from_m"):
+        EnvConfig(centerline=centerline_path, landing_bonus=50.0)
+
+
+def test_slide_reward(centerline_path, tmp_path):
+    accelerate, brake = action_index("straight", "accelerate"), action_index("straight", "brake")
+    actions = [accelerate] * 20 + [brake] * 6 + [accelerate] * 20
+    slide = set(range(3, 12)) | set(range(20, 46))  # before and in the zone, then braking and back up
+
+    def episode(game, **overrides):
+        env = make(game, centerline_path, **overrides)
+        env.reset()
+        steps = []
+        for k, a in enumerate(actions):
+            game.sliding = k in slide
+            _, reward, terminated, _, info = env.step(a)
+            assert not terminated and info["sliding"] == (k in slide)
+            steps.append((reward, info))
+        game.sliding = False
+        env.close()
+        return steps
+
+    with FakeGame() as game:
+        plain = episode(game)
+        zone = (plain[8][1]["progress_m"], plain[40][1]["progress_m"])
+        slid = episode(game, slide_zones_m=(zone,), slide_reward_per_kmh=0.1)
+    speeds = [info["speed_kmh"] for _, info in plain]
+    paid = [info["slide_reward"] for _, info in slid]
+    assert all(r1 - r0 == pytest.approx(p) for (r0, _), (r1, _), p in zip(plain, slid, paid))
+    assert paid[:8] == [0.0] * 8  # sliding before the zone
+    assert paid[8] == pytest.approx(0.1 * (speeds[8] - speeds[7]))  # measured from the step before the zone
+    assert all(p > 0 for p in paid[9:12])  # sliding and gaining speed in the zone
+    assert paid[12:26] == [0.0] * 14  # gaining without sliding, then braking
+    regained = [k for k in range(26, 40) if paid[k] > 0]
+    best = max(speeds[7:26])
+    assert regained and speeds[regained[0] - 1] <= best < speeds[regained[0]]  # back above the best only
+    assert paid[regained[0]] == pytest.approx(0.1 * (speeds[regained[0]] - best))
+    assert paid[40:] == [0.0] * 6  # past the zone
+
+    path = tmp_path / "env.yaml"
+    path.write_text(f"centerline: {centerline_path}\nslide_zones_m:\n  - [680, 950]\n  - [1090, 1500]\n")
+    assert EnvConfig.from_yaml(path).slide_zones_m == ((680, 950), (1090, 1500))
+    with pytest.raises(ValueError, match="slide_zones_m"):
+        EnvConfig(centerline=centerline_path, slide_zones_m=((950, 680),))
+
+
+def test_wall_rays_in_the_observation(centerline_path, tmp_path):
+    from tmnf_rl.env.walls import WallMap
+
+    floor = np.zeros((80, 900), dtype=bool)  # x from -20 m, z from -50 m, 0.5 m pixels
+    floor[20:60, :] = True  # walls at x = -10 and x = +10 along the first straight
+    WallMap(floor, (-20.0, -50.0), 0.5, {"map_uid": "fake-uid"}).save(tmp_path / "walls.npz")
+    with FakeGame() as game:
+        plain = make(game, centerline_path)
+        assert "rays" not in plain.layout and plain.observation_space.shape == (45,)
+        plain.close()
+        env = make(game, centerline_path, walls=str(tmp_path / "walls.npz"), ray_max_m=50.0)
+        obs, _ = env.reset()
+        assert env.observation_space.shape == (49,) and env.observation_space.contains(obs)
+        # at the start, facing +z: each wheel is 0.9 m from the middle, its ray 45 degrees outward
+        assert obs[env.layout["rays"]] * 50 == pytest.approx([(10 - 0.9) * np.sqrt(2)] * 4, abs=0.5)
+        env.close()
+
+
 def test_center_distance_penalty(centerline_path):
     actions = [action_index("straight", "accelerate")] * 10 + [action_index("left", "accelerate")] * 50
     rewards, distances = {}, []

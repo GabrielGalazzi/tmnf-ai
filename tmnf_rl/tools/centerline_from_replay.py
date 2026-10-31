@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import sys
 from pathlib import Path
 
 from tmnf_rl.env.centerline import Centerline
@@ -22,6 +23,8 @@ def main() -> None:
     parser.add_argument("--spacing", type=float, default=0.5, help="metres between saved points")
     parser.add_argument("--smooth", type=float, default=0.0, help="moving-average window in metres")
     args = parser.parse_args()
+    # Nicknames may hold characters a redirected cp1252 stdout cannot encode.
+    sys.stdout.reconfigure(errors="backslashreplace")
 
     replay = read_replay(args.replay)
     medals = ", ".join(f"{k} {v / 1000:.2f}" for k, v in replay.medal_times_ms.items())

@@ -58,7 +58,7 @@ def main() -> None:
             f"{env.observation_space.shape[0]} (different lookahead_m or include_progress?)"
         )
     recorded = policy.meta.get("result")
-    origin = f", generation {policy.meta['generation']}" if "generation" in policy.meta else ""
+    origin = "".join(f", {key} {policy.meta[key]}" for key in ("generation", "iteration") if key in policy.meta)
     print(f"{args.policy}: {policy.spec.n_params} parameters{origin}, env config {config_path}")
 
     seed = (recorded or {}).get("seed")

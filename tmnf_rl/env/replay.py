@@ -142,7 +142,7 @@ def strip_formatting(text: str) -> str:
 # ---------------------------------------------------------------------- gbx container
 
 
-def _split_gbx(data: bytes) -> tuple[dict[int, bytes], bytes]:
+def _split_gbx(data: bytes, expected_class: int = CLASS_REPLAY) -> tuple[dict[int, bytes], bytes]:
     """Returns the header chunks and the (decompressed) body."""
     if data[:3] != b"GBX":
         raise ReplayError("not a Gbx file")
@@ -153,8 +153,10 @@ def _split_gbx(data: bytes) -> tuple[dict[int, bytes], bytes]:
     if fmt[:1] != b"B":
         raise ReplayError("text Gbx files are not supported")
     class_id, user_size = struct.unpack_from("<II", data, 9)
-    if class_id != CLASS_REPLAY:
-        raise ReplayError(f"not a replay (class 0x{class_id:08X}); expected a .Replay.Gbx")
+    if class_id != expected_class:
+        if expected_class == CLASS_REPLAY:
+            raise ReplayError(f"not a replay (class 0x{class_id:08X}); expected a .Replay.Gbx")
+        raise ReplayError(f"unexpected Gbx class 0x{class_id:08X} (expected 0x{expected_class:08X})")
 
     off = 17
     header_end = off + user_size

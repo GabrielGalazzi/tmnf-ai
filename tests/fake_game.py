@@ -27,7 +27,7 @@ FINISH_X = TURN_RADIUS + STRAIGHT_2 - 5.0
 COUNTDOWN_MS = -500
 MAP_NAME, MAP_UID = "FakeMap", "fake-uid"
 
-_SAVE = struct.Struct("<iddddi")
+_SAVE = struct.Struct("<idddddi")
 
 
 def track_points(step: float = 0.25) -> np.ndarray:
@@ -63,6 +63,8 @@ class FakeGame:
         self.inputs = [False, False, False, False]  # left, right, up, down
         self.analog_steer = 0  # C_SET_STEER, used while neither left nor right is held
         self.steer_commands: list[int] = []
+        self.airborne = False  # set by tests: no wheel touches the ground (the car itself stays on the track)
+        self.sliding = False  # set by tests: every wheel slides (the physics stay the same)
         self._restart()
         self.race_time = start_race_time
 
@@ -123,8 +125,8 @@ class FakeGame:
             finish_time=self.finish_time,
             gear=1,
             lateral_contact=False,
-            wheel_contact=np.ones(4, dtype=bool),
-            wheel_sliding=np.zeros(4, dtype=bool),
+            wheel_contact=np.full(4, not self.airborne),
+            wheel_sliding=np.full(4, self.sliding),
             wheel_material=np.zeros(4, dtype=int),
             position=np.array([self.x, 0.0, self.z]),
             rotation=rotation,
@@ -218,14 +220,18 @@ class FakeGame:
         elif msg == Msg.C_GET_STATE:
             self._conn.sendall(struct.pack("<i", Msg.S_RESPONSE) + self._state().to_bytes())
         elif msg == Msg.C_SAVE_STATE:
-            data = _SAVE.pack(self.race_time, self.x, self.z, self.psi, self.v, self.finish_time) if self.in_race else b""
+            data = (
+                _SAVE.pack(self.race_time, self.x, self.z, self.psi, self.v, self.yaw_rate, self.finish_time)
+                if self.in_race
+                else b""
+            )
             self._conn.sendall(struct.pack("<ii", Msg.S_RESPONSE, len(data)) + data)
         elif msg == Msg.C_REWIND:
             (n,) = self._read("<i")
             data = self._recv(n)
             ok = int(self.in_race and n > 0)
             if ok:
-                self.race_time, self.x, self.z, self.psi, self.v, self.finish_time = _SAVE.unpack(data)
+                self.race_time, self.x, self.z, self.psi, self.v, self.yaw_rate, self.finish_time = _SAVE.unpack(data)
                 self.finish_time = -1
             self._send("<ii", Msg.S_RESPONSE, ok)
         elif msg == Msg.C_GIVE_UP:

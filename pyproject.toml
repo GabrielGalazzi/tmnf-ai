@@ -12,6 +12,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+ppo = ["torch>=2.0", "matplotlib>=3.5"]  # Phase 2; matplotlib only for compare_runs --plot
 
 [build-system]
 requires = ["setuptools>=64"]
@@ -23,4 +24,4 @@ include = ["tmnf_rl*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-m 'not slow'"
-markers = ["slow: learning tests that take about a minute (run with -m slow)"]
+markers = ["slow: learning tests, about 40 s together (run with -m slow)"]

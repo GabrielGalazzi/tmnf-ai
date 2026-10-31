@@ -19,6 +19,7 @@ from .geometry import rotation_check
 from .observation import OBS_CLIP, ObservationBuilder
 from .protocol import STEER_FULL
 from .state import CarState
+from .walls import WallMap
 
 log = logging.getLogger(__name__)
 
@@ -38,8 +39,13 @@ class TMNFEnv(gym.Env):
             config = EnvConfig.from_yaml(config)
         self.cfg = config
         self.centerline = Centerline.load(config.centerline)
+        self.walls = WallMap.load(config.walls) if config.walls else None
+        if self.walls is not None and self.walls.meta.get("map_uid") != self.centerline.meta.get("map_uid"):
+            log.warning("wall map %s is for map %s, the center line for %s", config.walls,
+                        self.walls.meta.get("map_uid"), self.centerline.meta.get("map_uid"))
         self.obs_builder = ObservationBuilder(
-            self.centerline, config.lookahead_m, config.max_center_distance_m, config.include_progress
+            self.centerline, config.lookahead_m, config.max_center_distance_m, config.include_progress,
+            self.walls, config.ray_max_m,
         )
         self.action_space = spaces.Discrete(N_ACTIONS)
         self.observation_space = spaces.Box(-OBS_CLIP, OBS_CLIP, (self.obs_builder.size,), np.float32)
@@ -57,6 +63,14 @@ class TMNFEnv(gym.Env):
         self._prev_action = NO_OP
         self._steps = 0
         self._stall_penalty = 0.0  # per-step penalties since the last progress
+        # Flights: first airborne tick of the current one (None on the ground), whether it took off
+        # in the final jump, and the touchdown of the last flight that qualifies for landing_bonus.
+        self._air_start: int | None = None
+        self._air_start_final = False
+        self._landing_time: int | None = None
+        # Slide zones: the previous step's speed and, per zone entered, the fastest speed reached there.
+        self._speed_kmh = 0.0
+        self._zone_best: dict[int, float] = {}
         self.first_steer_offset: int | None = None  # first_steer_noise: analog units added on the first step
         self.timing_anomalies = 0  # control ticks whose race-time spacing != step_ms
         # Wall-clock time of the last step (game simulation + round trip). Kept
@@ -80,6 +94,8 @@ class TMNFEnv(gym.Env):
         self._prev_action = NO_OP
         self._steps = 0
         self._stall_penalty = 0.0
+        self._air_start, self._air_start_final, self._landing_time = None, False, None
+        self._speed_kmh, self._zone_best = state.speed * 3.6, {}
         if self.cfg.first_steer_noise:
             k = int(self.cfg.first_steer_noise * STEER_FULL)
             self.first_steer_offset = int(self.np_random.integers(-k, k, endpoint=True))
@@ -108,8 +124,19 @@ class TMNFEnv(gym.Env):
         proj = self.centerline.project(state.position, hint_s=self._s)
         progress = proj.s - self._s
         self._s = proj.s
-        penalty = cfg.time_penalty + cfg.center_distance_penalty * min(1.0, proj.distance / cfg.max_center_distance_m)
-        reward = cfg.progress_reward_per_m * progress - penalty
+        airborne = not state.wheel_contact.any()
+        final_jump = cfg.final_jump_from_m is not None and proj.s >= cfg.final_jump_from_m
+        self._track_flight(state, airborne, final_jump)
+
+        distance_penalty = cfg.center_distance_penalty * min(1.0, proj.distance / cfg.max_center_distance_m)
+        reward = cfg.progress_reward_per_m * progress
+        if airborne and final_jump:
+            distance_penalty = 0.0
+            reward += cfg.final_jump_reward_per_m * self._speed_to_finish(state) * cfg.step_ms / 1000
+        slide_reward = self._slide_reward(state, proj.s)
+        reward += slide_reward
+        penalty = cfg.time_penalty + distance_penalty
+        reward -= penalty
         if proj.s > self._best_s + cfg.no_progress_min_m:
             self._best_s, self._best_s_time = proj.s, state.race_time
             self._stall_penalty = 0.0
@@ -118,13 +145,17 @@ class TMNFEnv(gym.Env):
 
         elapsed = state.race_time - self._start_race_time
         terminated, truncated, reason = False, False, None
+        landing_bonus = False
         if state.finished:
             terminated, reason = True, "finished"
             time_left_s = max(0.0, (cfg.max_episode_ms - (state.finish_time - self._start_race_time)) / 1000)
             reward += cfg.finish_bonus + cfg.finish_time_bonus_per_s * time_left_s
+            if cfg.landing_bonus and self._landed_at_finish(state):
+                reward += cfg.landing_bonus
+                landing_bonus = True
         elif not state.in_race:
             terminated, reason = True, "left_race"
-        elif proj.distance > cfg.max_center_distance_m:
+        elif proj.distance > cfg.max_center_distance_m and (cfg.off_track_while_airborne or not airborne):
             terminated, reason = True, "off_track"
         elif state.race_time - self._best_s_time > cfg.no_progress_ms:
             terminated, reason = True, "no_progress"
@@ -137,7 +168,7 @@ class TMNFEnv(gym.Env):
         self.last_step_real_ms = real_dt * 1000
         obs = self.obs_builder.build(state, proj, a)
         info = self._info(state, proj)
-        info.update(race_dt_ms=race_dt, reason=reason)
+        info.update(race_dt_ms=race_dt, reason=reason, landing_bonus=landing_bonus, slide_reward=slide_reward)
         return obs, float(reward), terminated, truncated, info
 
     def close(self):
@@ -167,9 +198,46 @@ class TMNFEnv(gym.Env):
             "lateral_m": proj.lateral,
             "center_distance_m": proj.distance,
             "wall_contact": state.lateral_contact,
+            "airborne": not state.wheel_contact.any(),
+            "sliding": bool(state.wheel_sliding.any()),
             "finished": state.finished,
             "finish_time_ms": state.finish_time if state.finished else None,
         }
+
+    def _track_flight(self, state: CarState, airborne: bool, final_jump: bool) -> None:
+        if airborne:
+            if self._air_start is None:
+                self._air_start, self._air_start_final = state.race_time, final_jump
+        elif self._air_start is not None:
+            if self._air_start_final and state.race_time - self._air_start >= self.cfg.landing_min_air_ms:
+                self._landing_time = state.race_time
+            self._air_start = None
+
+    def _landed_at_finish(self, state: CarState) -> bool:
+        """Whether a finish earns landing_bonus (see EnvConfig)."""
+        cfg = self.cfg
+        if self._air_start is not None:  # still flying
+            return self._air_start_final and state.race_time - self._air_start >= cfg.landing_min_air_ms
+        return self._landing_time is not None and state.finish_time - self._landing_time <= cfg.landing_window_ms
+
+    def _slide_reward(self, state: CarState, s: float) -> float:
+        """slide_reward_per_kmh times the km/h gained, while sliding, above the zone's best (see EnvConfig)."""
+        speed = state.speed * 3.6
+        previous, self._speed_kmh = self._speed_kmh, speed
+        zone = next((k for k, (lo, hi) in enumerate(self.cfg.slide_zones_m) if lo <= s < hi), None)
+        if zone is None:
+            return 0.0
+        best = self._zone_best.get(zone, previous)  # entering the zone: measured from the step before
+        self._zone_best[zone] = max(best, speed)
+        if state.wheel_sliding.any() and speed > best:
+            return self.cfg.slide_reward_per_kmh * (speed - best)
+        return 0.0
+
+    def _speed_to_finish(self, state: CarState) -> float:
+        """Velocity component toward the end of the line, m/s (negative when moving away)."""
+        to_finish = self.centerline.points[-1] - state.position
+        distance = float(np.linalg.norm(to_finish))
+        return float(state.linear_speed @ to_finish) / distance if distance > 0 else 0.0
 
     def _send_action(self, a: int) -> None:
         """Sends the inputs and lets the game run to the next control tick.

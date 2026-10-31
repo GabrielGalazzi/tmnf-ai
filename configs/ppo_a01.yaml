@@ -1,0 +1,44 @@
+# PPO on A01-Race, with the algorithm settings of ppo_toy90.yaml and a larger network.
+# Every key is a field of tmnf_rl.ppo.config.PPOConfig; omitted keys use its defaults.
+#   python -m tmnf_rl.tools.train_ppo --config configs/ppo_a01.yaml --ports 8478 8479 8480 8481
+# a01.yaml has no `map`: put every instance in a race on A01 (campaign menu) before starting.
+
+env: configs/a01.yaml
+
+# A01's line is 2200 m, ten times the toy map's 217 m, and an episode may last 60 s (1200 steps).
+# 10 M steps is about 3.5 h at the toy ES run's 800 steps/s; extend with --resume --total-steps.
+total_steps: 10000000
+n_steps: 512          # per instance per iteration: 2048 steps per update with 4 instances
+
+learning_rate: 0.0003
+epochs: 10
+minibatches: 4        # 512 samples each with 4 instances
+gamma: 0.99           # at 20 decisions per second, a horizon of about 5 s
+gae_lambda: 0.95
+clip_coef: 0.2
+vf_coef: 0.5
+max_grad_norm: 0.5
+target_kl: null       # e.g. 0.02 to cut an update short if the policy moves too far
+
+# Entropy bonus, annealed over the first 3 M steps (the toy run: 1 M of 3 M), since reaching the
+# later sections of the track takes longer here.
+ent_coef: 0.02
+ent_coef_final: 0.002
+ent_anneal_steps: 3000000
+seed: 0
+
+# 49 -> 256 -> 256 -> 9 actor (81k parameters, ten times the toy network; 49 inputs with the wall
+# rays); the critic has the same hidden layers. An update then takes ~0.5 s on 4 learner threads.
+hidden: [256, 256]
+activation: tanh
+torch_threads: 4
+
+# One greedy (argmax) episode per instance every 25 iterations. Each one abandons the training
+# episodes in progress; every 5 iterations cost about 18% of the wall time on A01.
+eval_every: 25
+checkpoint_every: 25
+stop_after_finishes: 0  # e.g. 10: stop once every greedy episode has finished 10 evaluations in a row
+
+# One port per game instance (python -m tmnf_rl.tools.launch); --ports overrides it.
+# Default: the env config's port.
+# ports: [8478, 8479, 8480, 8481]

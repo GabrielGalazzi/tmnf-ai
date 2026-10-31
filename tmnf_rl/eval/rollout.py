@@ -30,6 +30,7 @@ class EpisodeResult:
     reason: str  # finished, off_track, no_progress, left_race or time_limit
     actions: tuple[int, ...]
     seed: int | None = None  # passed to env.reset (draws the env's first_steer_noise)
+    landing_bonus: bool = False  # the finish earned the env's landing_bonus
     # Wall-clock measurements, left out of comparisons: equal results mean equal episodes.
     real_s: float = field(default=0.0, compare=False)
     timing_anomalies: int = field(default=0, compare=False)
@@ -73,6 +74,7 @@ def run_episode(
         reason=str(info["reason"]),
         actions=tuple(actions),
         seed=seed,
+        landing_bonus=bool(info["landing_bonus"]),
         real_s=time.perf_counter() - t0,
         timing_anomalies=env.timing_anomalies - anomalies,
     )

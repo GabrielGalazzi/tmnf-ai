@@ -9,6 +9,7 @@
 | yaw_rate       | 1           | rotation about the vertical axis                   |
 | center_offset  | 1           | signed distance to the center line, + = left       |
 | lookahead      | 2 x K       | next center-line points as (forward, left) in car frame |
+| rays           | 0 or 4      | wall distance 45 degrees outward from each wheel / ray_max_m (walls.py) |
 | prev_action    | N_ACTIONS   | one-hot                                            |
 | progress       | 0 or 1      | fraction of the track done (Phase 1 only)          |
 """
@@ -21,6 +22,7 @@ from .actions import N_ACTIONS
 from .centerline import Centerline, Projection
 from .geometry import heading_2d, left_of, to_car_2d, world_to_local, xz
 from .state import CarState
+from .walls import WallMap
 
 VELOCITY_SCALE = 100.0  # m/s (360 km/h)
 YAW_RATE_SCALE = np.pi  # rad/s
@@ -34,12 +36,16 @@ class ObservationBuilder:
         lookahead_m: tuple[float, ...],
         max_center_distance_m: float,
         include_progress: bool,
+        walls: WallMap | None = None,
+        ray_max_m: float = 50.0,
     ):
         self.centerline = centerline
         self.lookahead_m = np.asarray(lookahead_m, dtype=np.float64)
         self.lookahead_scale = float(self.lookahead_m.max())
         self.center_scale = max_center_distance_m
         self.include_progress = include_progress
+        self.walls = walls
+        self.ray_max_m = ray_max_m
 
         sizes = {
             "wheel_contact": 4,
@@ -49,8 +55,11 @@ class ObservationBuilder:
             "yaw_rate": 1,
             "center_offset": 1,
             "lookahead": 2 * len(self.lookahead_m),
+            "rays": 4,
             "prev_action": N_ACTIONS,
         }
+        if walls is None:
+            del sizes["rays"]
         if include_progress:
             sizes["progress"] = 1
         self.layout: dict[str, slice] = {}
@@ -78,6 +87,8 @@ class ObservationBuilder:
         ahead = self.centerline.point_at(proj.s + self.lookahead_m)
         local = to_car_2d(xz(ahead), xz(state.position), heading)
         obs[L["lookahead"]] = local.ravel() / self.lookahead_scale
+        if self.walls is not None:
+            obs[L["rays"]] = self.walls.wheel_rays(state.position, heading, self.ray_max_m) / self.ray_max_m
 
         obs[L["prev_action"].start + prev_action] = 1.0
         if self.include_progress:

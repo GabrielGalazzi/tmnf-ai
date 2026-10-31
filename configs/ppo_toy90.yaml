@@ -1,0 +1,40 @@
+# Phase 2: PPO on the toy map, against the same env config, observations, actions and network as
+# es_toy90.yaml, so that the two compare fairly (tmnf_rl.tools.compare_runs).
+# Every key is a field of tmnf_rl.ppo.config.PPOConfig; omitted keys use its defaults.
+#   python -m tmnf_rl.tools.train_ppo --config configs/ppo_toy90.yaml --ports 8478 8479 8480 8481
+
+env: configs/toy90.yaml
+
+total_steps: 3000000  # training steps, all instances together (the 500-generation ES run took 3.4 M)
+n_steps: 512          # per instance per iteration: 2048 steps per update with 4 instances
+
+learning_rate: 0.0003
+epochs: 10
+minibatches: 4        # 512 samples each with 4 instances
+gamma: 0.99           # at 20 decisions per second, a horizon of about 5 s
+gae_lambda: 0.95
+clip_coef: 0.2
+vf_coef: 0.5
+max_grad_norm: 0.5
+target_kl: null       # e.g. 0.02 to cut an update short if the policy moves too far
+
+# Entropy bonus: high at first so the policy keeps trying all nine actions, then annealed.
+ent_coef: 0.02
+ent_coef_final: 0.002
+ent_anneal_steps: 1000000
+seed: 0               # with the same seed, the actor starts from the ES run's initial weights
+
+hidden: [64, 64]      # 45 -> 64 -> 64 -> 9 actor, as in ES; the critic has the same hidden layers
+activation: tanh
+
+eval_every: 5         # one greedy (argmax) episode per instance every 5 iterations
+checkpoint_every: 25
+stop_after_finishes: 0  # e.g. 10: stop once every greedy episode has finished 10 evaluations in a row
+
+# One port per game instance (python -m tmnf_rl.tools.launch); --ports overrides it.
+# Default: the env config's port.
+# ports: [8478, 8479, 8480, 8481]
+
+# EnvConfig fields to change for training only (keep them equal to the ES run's for a fair comparison):
+# env_overrides:
+#   game_speed: 20.0
