@@ -192,7 +192,10 @@ both combined, from toy maps up to A01). User-facing setup and commands are in
   10 M steps, best lap 24.47 s). No ES run on A01 existed (only toy90: 45
   inputs, 9 actions), so the pipeline starts with `configs/es_a01.yaml`
   (52 -> 64 -> 64 -> 63, 11,647 parameters, capped at 1000 generations / 4 h)
-  into `runs/phase4/es_a01`. Commands are in tmnf-rl-plan.md, Phase 4.
+  into `runs/phase4/es_a01`. Commands are in tmnf-rl-plan.md, Phase 4;
+  [train_control.md](train_control.md) is the user's step-by-step runbook
+  (tests to comparison, fixed run dirs, `$ports`): keep it in sync with the
+  tools' flags and output.
   First version (same day) copied the ES weights into a 64x64 actor with
   the logits divided by a temperature; on the fake track that seed was
   near-uniform at T = 1 (finished 0/17 sampled episodes) and only finished
@@ -209,6 +212,19 @@ both combined, from toy maps up to A01). User-facing setup and commands are in
   nats vs target 0.11; seed and distilled actor both 16/16 greedy at 8.37 s;
   the sampled distilled policy finished 8/8 warm-up episodes; warm-up ended
   early at EV 0.96 (lr 1e-3; at 3e-4 a new critic needed ~3x the steps).
+- **Phase 4 live results** (runs/phase4, 8 instances, 30 M PPO steps each,
+  2026-10-31 to 11-01; PPO at `configs/a01_x20.yaml`, ~2,100-2,300
+  steps/s; ES at x30, which is not deterministic): ES stopped at generation
+  84 (2.02 M steps, 9 min, 10 center finishes in a row) with a slow seed
+  (44-46 s laps; the replay at x30 gave 45.08 s vs 46.27 s recorded).
+  Distillation 97.7% held-out agreement; seed 14/16, distilled 15/16. All
+  three runs reached the same plateau: best lap 24.42 (both scratch) /
+  24.43 s (seeded), greedy 24.46-24.48 s, ~99.8% training completion, zone
+  slip 0.23 deg (no speedslide), landing bonus 0-5 times per run, little
+  gain after ~5 M steps (24.50 → 24.43 s). The seed slowed the fast line:
+  first training lap < 25 s at 1.69 M PPO steps vs 0.77 M (scratch) and
+  0.45 M (Phase 3 settings), and greedy laps stayed at 37-44 s until ~0.8 M.
+  No rollbacks or collapse warnings.
 - Phase 0 (1734006), Phase 1 (352384c) and the Phase 3 results (7f902d0) are
   committed; Phase 4 is not. Do not commit unless asked.
 - Offered, not done: extract the map embedded in a replay (body chunk
