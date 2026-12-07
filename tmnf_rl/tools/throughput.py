@@ -34,7 +34,7 @@ from pathlib import Path
 import numpy as np
 
 from tmnf_rl.env import EnvConfig, TMNFEnv
-from tmnf_rl.es.policy import MLPPolicy
+from tmnf_rl.nets.policies import load_policy
 
 from . import setup_logging
 
@@ -45,7 +45,7 @@ def _worker(conn: Connection, config: EnvConfig, policy_path: Path | None, speed
     env = None
     try:
         env = TMNFEnv(config)
-        policy = MLPPolicy.load(policy_path) if policy_path else None
+        policy = load_policy(policy_path) if policy_path else None
         rng = np.random.default_rng(seed)
         obs, _ = env.reset()
         if speed:

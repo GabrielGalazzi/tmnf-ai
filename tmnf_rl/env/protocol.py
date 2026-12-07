@@ -2,7 +2,8 @@
 
 from enum import IntEnum
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2  # 2 added C_SAVE_SLOT / C_REWIND_SLOT
+MIN_PROTOCOL_VERSION = 1  # older plugins still work, without the slots
 DEFAULT_PORT = 8478
 STEER_FULL = 65536  # C_SET_STEER range is [-STEER_FULL, STEER_FULL], negative = left (TMInterface)
 
@@ -29,6 +30,8 @@ class Msg(IntEnum):
     C_TOGGLE_UI = 22
     C_DISCONNECT = 23
     C_PING = 24
+    C_SAVE_SLOT = 25  # protocol 2: keep a savestate inside the game
+    C_REWIND_SLOT = 26
 
 
 class GameState(IntEnum):

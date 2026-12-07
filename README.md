@@ -25,6 +25,7 @@ tmnf_rl/env/     bridge client, Gymnasium env, center line, observation, baselin
 tmnf_rl/es/      MLP policy, OpenAI-ES, sep-CMA-ES, worker pool, training loop (Phase 1)
 tmnf_rl/ppo/     PPO: rollout workers, actor-critic (torch), training loop (Phase 2); ES-seeded PPO (Phase 4)
 tmnf_rl/eval/    episode rollout, input-script export, side-by-side deterministic evaluation
+tmnf_rl/nets/    numpy policies for the rollout workers (road-and-car network), input normalization
 tmnf_rl/tools/   command-line tools (below)
 plugin/          TMInterface plugin
 configs/         environment configs (YAML, fields of EnvConfig)
@@ -117,6 +118,10 @@ Run everything from the repository root.
    python -m tmnf_rl.tools.launch --n 4 --base-port 8478
    python -m tmnf_rl.tools.benchmark --config configs/toy90.yaml --ports 8478 8479 8480 8481
    ```
+
+   `launch` moves each window into a fixed layout (`launcher.WINDOW_SLOTS`, set for a
+   2560x1600 screen at 150% scaling): `--no-arrange` leaves them where the game opens them, and
+   `--arrange` (with `--n`/`--base-port`) only arranges games that already run.
 
    Run the game windowed (a minimized game stops), and set `autologin` in the
    config (`"1"` = first profile in the list). Without it every new instance
@@ -253,6 +258,71 @@ the policy as deployed), the counterpart of the ES center.
 
 PPO settings are the fields of [tmnf_rl/ppo/config.py](tmnf_rl/ppo/config.py).
 
+## Phase 5: new observation, network, several maps
+
+The road observation (`configs/a01_road.yaml`), the road-and-car network
+with its learner on the GPU (`network: simba`, `device: cuda`), steering by
+level count (`steer_levels`), training on several maps at once (`maps`,
+`map_weights`), per-map reward scaling, and transfer of a trained network to
+other maps (`init_from`). Design and measurements: [tmnf-rl-plan.md](tmnf-rl-plan.md),
+Phase 5. Step by step, the three-map curriculum (Level 3 with a drift
+reward and a fall penalty, TAS Training - SpeedSlide with the slide reward,
+then A01): [train_control.md](train_control.md).
+
+```
+python -m tmnf_rl.tools.check_savestate --config configs/a01_road.yaml --port 8478   # once, before start states
+python -m tmnf_rl.tools.train_seeded --config configs/ppo_a01_simba.yaml --run-dir runs/stage2/simba
+python -m tmnf_rl.tools.train_seeded --config configs/ppo_curriculum_level3.yaml --run-dir runs/curriculum/1_level3
+python -m tmnf_rl.tools.train_seeded --config configs/ppo_curriculum_speedslide.yaml --run-dir runs/curriculum/2_speedslide
+python -m tmnf_rl.tools.train_seeded --config configs/ppo_curriculum_a01.yaml --run-dir runs/curriculum/3_a01
+```
+
+## A3C and TD3
+
+Two more learners on PPO's environment, observation and networks
+([tmnf_rl/asyncrl/](tmnf_rl/asyncrl/__init__.py)). Both are asynchronous:
+every game instance plays on its own in a worker process while one learner
+trains on what arrives, so no instance waits for the slowest one, and the
+games keep running during the updates.
+
+- **A3C** (`train_a3c`): each instance plays the stochastic policy for
+  `n_steps` (32) steps and sends the segment; the learner makes one
+  advantage actor-critic step on it at once (n-step returns, or GAE with
+  `gae_lambda` < 1; RMSprop by default) and that instance plays the new
+  weights next. The actor and critic are PPO's, and so are the policy files
+  and `state.pt`.
+- **TD3** (`train_td3`): a deterministic actor with two outputs, steering and
+  throttle in [-1, 1], mapped onto the env's discrete actions (the nearest
+  steering level; accelerate above +1/3, brake below -1/3, coast between),
+  so the env and the observation stay PPO's. Twin Q critics (PPO's critic
+  network, with the action as extra inputs), target networks, delayed actor
+  updates, target policy smoothing and a replay buffer (saved to
+  `replay.npz` when the run stops). `updates_per_step` keeps the learner and
+  the instances in step.
+
+The A01 configs copy `configs/ppo_a01_fresh_speedslide.yaml` (env, rewards,
+reward scaling, road-and-car network, normalization, seed, budget) and put
+the runs in its group, so `compare_runs --group runs/a01_fresh` and
+`plot_group` show the three side by side. `evaluate` and `compare_policies`
+play the policies like any other. The A3C config's learner runs on the
+CPU and the TD3 config's on the GPU (`device: cuda`). The games render on
+the same GPU while these learners train, so the GPU is not always the
+faster one: with 8 games idling in races, a TD3 update took 277 ms on the
+RTX 4070 and 174 ms on 4 CPU threads. `--device cpu` or `--device cuda`
+overrides the config, also with `--resume`. With several instances a run
+is not reproducible (segments arrive in the games' order).
+
+```powershell
+python -m tmnf_rl.tools.train_a3c --config configs/a3c_a01_fresh_speedslide.yaml --run-dir runs/a01_fresh/a3c
+python -m tmnf_rl.tools.train_td3 --config configs/td3_a01_fresh_speedslide.yaml --run-dir runs/a01_fresh/td3
+python -m tmnf_rl.tools.train_td3 --resume runs/a01_fresh/td3 --total-steps 20000000
+python -m tmnf_rl.tools.train_td3 --resume runs/a01_fresh/td3 --device cuda
+python -m tmnf_rl.tools.compare_runs --group runs/a01_fresh --plot runs/a01_fresh/curves.png
+```
+
+Settings are the fields of `A3CConfig` and `TD3Config` in
+[tmnf_rl/asyncrl/config.py](tmnf_rl/asyncrl/config.py).
+
 ## Phase 4: ES-seeded PPO
 
 The design, the handoff steps and the exact commands are in
@@ -306,6 +376,13 @@ print(info["reason"], info["finish_time_ms"])
   (45 values with the default 10 lookahead points; `include_car_dynamics` adds
   8: tilt, angular velocity, gear, turning rate; `walls` adds 4 rays; analog
   steering replaces the 9-value previous-action one-hot with 4 values).
+  `observation: road` (needs `walls`; `configs/a01_road.yaml`) switches to
+  the road observation instead: car features in the car frame, the last 4
+  actions, a road tensor of 32 center-line points every 7 m ahead with 8
+  features each, and the critic's progress and map one-hot last
+  ([tmnf_rl/env/schema.py](tmnf_rl/env/schema.py) defines both; the
+  trainers print the schema at the start of a run). PPO's `obs_norm`
+  normalizes the continuous inputs by running statistics.
 - Reward: `0.1` per metre of center-line progress, `-0.01` per step, a finish
   bonus that grows with time to spare. Sliding is not penalized.
 - Episodes end on finish, off track (more than 20 m from the line), no

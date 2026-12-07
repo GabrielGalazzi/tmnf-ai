@@ -1,0 +1,95 @@
+# A01 alone, a fresh network, held tightly to the line so that it learns the WR's diagonal jump on the first
+# descent: ppo_a01_fresh_speedslide.yaml with
+#   - no wall ending: touching a wall on the descent no longer ends the episode (the -5 per contact step stays);
+#   - a center-distance penalty measured horizontally, full at 5 m from the line instead of 25 m (3D), larger
+#     on the whole line (0.05 -> 0.1) and largest on the descent (0.3 from 340 to 620 m).
+#   python -m tmnf_rl.tools.train_seeded --config configs/ppo_a01_fresh_line.yaml --run-dir runs/a01_fresh/line
+#   python -m tmnf_rl.tools.compare_runs --group runs/a01_fresh
+# A01 is not loaded by command: put every instance in a race on A01 (campaign menu) first.
+#
+# Why (runs/a01_fresh, 2026-11-05): none of the four runs (PPO x2, A3C, TD3) took the descent diagonally. The
+# line crosses ~30 m sideways there (z 705 -> 670 between 340 and 500 m, in the air from ~360 to ~460 m) and
+# then runs 2.5-3 m from the left wall (470-545 m): the WR's landing was inside the wall-ending zone, where a
+# touch cost the rest of the lap. The old penalty, 0.05 x 3D distance / 25 m, cost 0.004 per step at 2 m off
+# the line, ~1% of the progress reward (~0.45 per step at A01's mean ~89 m/s).
+env: configs/a01_road.yaml
+env_overrides:
+  # As in ppo_a01_fresh_speedslide.yaml (see the comments there): the perfect-angle speedslide reward in the
+  # slide zones, no km/h-gained slide reward, 12.5 per second of the final flight instead of the landing bonus.
+  speedslide_reward_per_m: 0.4
+  speedslide_min_kmh: 400.0
+  speedslide_tolerance: 1.0
+  slide_reward_per_kmh: 0.0
+  landing_bonus: 0.0
+  finish_air_bonus_per_s: 12.5
+  # -5 per step touching a wall on the descent (405-605 m), as before, but the episode goes on.
+  wall_contact_penalty: 5.0
+  wall_contact_zones_m:
+    - [405, 605]
+  wall_contact_ends: false
+  wall_contact_refund_penalties: false
+  # Follow the line tightly. Per step: 0.1 x min(1, |horizontal offset| / 5 m), so 2 m off costs 0.04 (~9% of
+  # the progress reward), 5 m or more 0.1 (~22%). Horizontal, because the line flies over the first descent
+  # higher than a slower car can: the diagonal is the course, not the height. The off-track limit (25 m, 3D,
+  # only once a wheel is down) and the final jump's exemption in the air are unchanged.
+  center_distance_penalty: 0.1
+  center_distance_full_m: 5.0
+  center_distance_horizontal: true
+  # On the descent, from just before the crest (~360 m) to past the wall stretch: 0.3 per step at 5 m or more,
+  # about two thirds of the progress reward. Going straight down instead of diagonally (5-30 m off for ~2 s,
+  # ~40 steps) then costs ~12 per lap, holding the line ~0.
+  center_distance_zones_m:
+    - [340, 620, 0.3]
+  # Stop with an error if an instance is on another map: with a single map the env only warns.
+  strict_map: true
+group: a01_fresh
+
+# Rewards divided by a running std of the discounted returns, as in the curriculum runs.
+reward_scaling: true
+
+total_steps: 10000000  # extend with --resume <run> --total-steps N
+n_steps: 512           # per instance per iteration: 4096 steps per update with 8 instances
+
+learning_rate: 0.0001
+epochs: 10
+minibatches: 4
+gamma: 0.99
+gae_lambda: 0.95
+clip_coef: 0.1
+vf_coef: 0.5
+max_grad_norm: 0.5
+target_kl: null
+ent_coef: 0.001
+ent_coef_final: 0.001
+ent_anneal_steps: 0
+seed: 0
+
+# The road-and-car network, freshly initialized, as in ppo_a01_fresh_speedslide.yaml.
+network: simba
+width: 256
+blocks: 3
+expansion: 4
+road_channels: 64
+device: cuda
+torch_threads: 4
+# U-shaped Beta(0.5, 0.5) prior over the 21 steering levels, as in ppo_a01_fresh_speedslide.yaml.
+init_steer_beta: 0.5
+
+obs_norm: true
+obs_norm_clip: 5.0
+obs_norm_share_road: true
+freeze_obs_norm: false
+
+eval_every: 25
+checkpoint_every: 100
+stop_after_finishes: 0
+collapse_window: 5
+
+ports: [8478, 8479, 8480, 8481, 8482, 8483, 8484, 8485]   # python -m tmnf_rl.tools.launch --n 8
+
+# From scratch: no transfer, seed, distillation, warm-up or KL anchor.
+init_from: null
+seed_checkpoint: null
+distill_steps: 0
+critic_warmup_steps: 0
+kl_anchor_coef: 0.0

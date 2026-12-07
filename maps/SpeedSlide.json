@@ -1,0 +1,19 @@
+{
+  "map_name": "TAS Training - SpeedSlide",
+  "map_uid": "oDzBJpqT6CJlfPgsT0JhpmYmQ8d",
+  "source": "replay TAS Training - SpeedSlide.Replay.Gbx",
+  "replay_player": "\u00a7\u05e7\u03a3\u30e8\u0110\u015c\u0442\u30e8\u042f 1479",
+  "recorded_finish_ms": 13790,
+  "checkpoint_times_ms": [
+    13790
+  ],
+  "medal_times_ms": {
+    "bronze": 21000,
+    "silver": 17000,
+    "gold": 15000,
+    "author": 13920
+  },
+  "spacing_m": 0.5000334456144375,
+  "length_m": 1346.0407040187736,
+  "n_points": 2693
+}

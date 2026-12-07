@@ -1,0 +1,73 @@
+# Curriculum, map 1 (train_control.md): "Level 3", raised platforms with no barriers at their edges,
+# over grass and water. Its rewards teach drifting, and falling off ends the episode with a penalty.
+# The observation settings equal configs/speedslide.yaml and configs/a01_road.yaml: the three maps
+# train one network, which needs the same inputs on every map (tests/test_curriculum.py checks it).
+#   python -m tmnf_rl.tools.centerline_from_replay "<Replays>/Downloaded/Level 3.Replay.gbx" --out maps/Level3.npy
+#   python -m tmnf_rl.tools.walls_from_image maps/Level3-topview.png --centerline maps/Level3.npy --replay "<Replays>/Autosaves/Galazzi_Level 3.Replay.gbx" --plot maps/Level3-walls.png
+# The replay is sigN|Miki.hm's 41.06 s run (author 41.93 s): 1906.0 m, on the platform at 25.3 m all the
+# way. Not exix's 40.42 s run: it jumps a 15 m grass gap and skips a U-shaped section (user: no shortcut).
+
+centerline: maps/Level3.npy
+# Loaded by TMInterface's map command (relative to Tracks/Challenges) when the game is on another map.
+map: "My Challenges/Level 3.Challenge.Gbx"
+
+step_ms: 50
+game_speed: 10.0  # 20 was not deterministic with 8 instances (2026-12-06); 12 was the fastest that stayed exact
+max_episode_ms: 75000   # bronze is 63 s
+
+no_progress_ms: 2000
+# Also scales the center offset in the observation: keep the same on every map of the curriculum.
+max_center_distance_m: 25.0
+off_track_while_airborne: false
+
+include_progress: false   # the road observation gives progress to the critic only
+# The platform's edges, traced from a top-view screenshot (the blocks do not describe them; they are
+# where the car falls off). The strip is 18.5-20 m wide.
+walls: maps/Level3-walls.npz
+ray_max_m: 50.0
+include_car_dynamics: true
+analog_steer_step: 0.1
+
+observation: road
+road_points: 32
+road_spacing_m: 7.0
+curvature_window_m: 5.0
+action_history: 4
+max_maps: 8
+
+center_distance_penalty: 0.05
+refund_stall_penalties: true
+first_steer_noise: 0.00009
+
+# Falling off: the platform's top is at 24 m (the car at ~25.3 m), the grass at y=1 and the water at
+# y=0 more than 15 m below. A car 5 m below the line has left the platform: the episode ends ("fell")
+# with -10 (the finish bonus), on top of the progress it will not make.
+fall_drop_m: 5.0
+fall_window_m: 30.0
+fall_penalty: 10.0
+
+# Drift reward: 2 per second at 15 degrees of slip or more (0 below 5, 0 past 45: a spin), only at
+# 100 km/h or faster (user's rule) and with a wheel on the ground. The zones are the stretches where
+# Miki's run slides more than 8 degrees (peaks 11-22 degrees, all at 101-256 km/h; median slip 1.3
+# over the lap), with 25 m either side, overlaps merged. Miki slides ~5.4 s per lap; holding a full
+# drift through every zone would pay about 33 (progress pays 191). An empty list = the whole lap.
+drift_reward_per_s: 2.0
+drift_zones_m:
+  - [71, 184]      # slides at 96-121 m (peak 20.3 deg, 131-153 km/h) and 147-159 m (14.1, 129-144)
+  - [223, 297]     # 248-272 m, 14.4 deg, 159-171 km/h
+  - [308, 390]     # 333-365 m, 22.1 deg, 121-185 km/h
+  - [623, 734]     # 648-662 m (12.8 deg, 162-168 km/h) and 694-709 m (17.7, 122-150)
+  - [736, 804]     # 761-779 m, 18.7 deg, 101-148 km/h
+  - [918, 995]     # 943-970 m, 20.1 deg, 129-180 km/h
+  - [1080, 1151]   # 1105-1126 m, 14.9 deg, 182-199 km/h
+  - [1257, 1326]   # 1282-1301 m, 13.7 deg, 218-228 km/h
+  - [1467, 1550]   # 1492-1525 m, 15.7 deg, 219-256 km/h
+  - [1762, 1831]   # 1787-1806 m, 11.0 deg, 223-245 km/h
+drift_min_speed_kmh: 100.0
+drift_min_slip_deg: 5.0
+drift_full_slip_deg: 15.0
+drift_max_slip_deg: 45.0
+
+section_marks_m: [475, 950, 1430]   # quarter-lap times in map_log.csv
+
+autologin: "1"                 # skips TMInterface's "Stay offline" notice (see toy90.yaml)

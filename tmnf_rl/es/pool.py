@@ -22,8 +22,11 @@ import numpy as np
 
 from tmnf_rl.env import EnvConfig, TMIError, TMNFEnv
 from tmnf_rl.eval.rollout import EpisodeResult, run_episode
+from tmnf_rl.nets.normalization import ObsNorm
 
-from .policy import MLPPolicy, MLPSpec
+from tmnf_rl.nets.policies import make_policy
+
+from .policy import MLPSpec
 
 log = logging.getLogger(__name__)
 
@@ -41,10 +44,16 @@ class Evaluator(Protocol):
 
 
 def score(
-    env: TMNFEnv, spec: MLPSpec, params: np.ndarray, seed: int | None = None, retries: int = 2
+    env: TMNFEnv,
+    spec: MLPSpec,
+    params: np.ndarray,
+    seed: int | None = None,
+    retries: int = 2,
+    norm: ObsNorm | None = None,
 ) -> EpisodeResult:
-    """One episode; retried after a lost connection (the env reconnects on reset)."""
-    policy = MLPPolicy(spec, params)
+    """One episode; retried after a lost connection (the env reconnects on reset). `norm`: the policy's
+    input normalization (PPO policies trained with it; ES has none)."""
+    policy = make_policy(spec, params, norm=norm)  # an MLP, or the road-and-car network (PPO)
     for attempt in range(retries + 1):
         try:
             return run_episode(env, policy, seed=seed)
@@ -58,14 +67,15 @@ def score(
 class SerialEvaluator:
     """Every episode in this process, on one game instance."""
 
-    def __init__(self, config: EnvConfig, spec: MLPSpec):
+    def __init__(self, config: EnvConfig, spec: MLPSpec, norm: ObsNorm | None = None):
         self.env = TMNFEnv(config)
         self.spec = spec
+        self.norm = norm
         self.n_instances = 1
 
     def evaluate(self, params: Sequence[np.ndarray], seeds: Sequence[int | None] | None = None) -> list[EpisodeResult]:
         seeds = _job_seeds(params, seeds)
-        return [score(self.env, self.spec, p, seed) for p, seed in zip(params, seeds)]
+        return [score(self.env, self.spec, p, seed, norm=self.norm) for p, seed in zip(params, seeds)]
 
     def evaluate_on_all(self, params: np.ndarray, seed: int | None = None) -> list[EpisodeResult]:
         return self.evaluate([params], [seed])
@@ -80,7 +90,7 @@ class SerialEvaluator:
         self.close()
 
 
-def _worker(conn: Connection, config: EnvConfig, spec: MLPSpec, log_level: int) -> None:
+def _worker(conn: Connection, config: EnvConfig, spec: MLPSpec, log_level: int, norm: ObsNorm | None) -> None:
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C reaches every process; the parent shuts us down
     logging.basicConfig(
         level=log_level,
@@ -95,7 +105,7 @@ def _worker(conn: Connection, config: EnvConfig, spec: MLPSpec, log_level: int) 
                 break
             job_id, params, seed = job
             try:
-                conn.send((job_id, score(env, spec, params, seed), None))
+                conn.send((job_id, score(env, spec, params, seed, norm=norm), None))
             except Exception:
                 conn.send((job_id, None, traceback.format_exc()))
     except (EOFError, OSError):
@@ -110,7 +120,14 @@ def _worker(conn: Connection, config: EnvConfig, spec: MLPSpec, log_level: int) 
 class ParallelEvaluator:
     """One worker process per game instance (port), see tmnf_rl.tools.launch."""
 
-    def __init__(self, config: EnvConfig, ports: Sequence[int], spec: MLPSpec, log_level: int = logging.INFO):
+    def __init__(
+        self,
+        config: EnvConfig,
+        ports: Sequence[int],
+        spec: MLPSpec,
+        log_level: int = logging.INFO,
+        norm: ObsNorm | None = None,
+    ):
         ctx = mp.get_context("spawn")
         self.ports = list(ports)
         self.spec = spec
@@ -121,7 +138,7 @@ class ParallelEvaluator:
             parent, child = ctx.Pipe()
             proc = ctx.Process(
                 target=_worker,
-                args=(child, config.replace(port=port), spec, log_level),
+                args=(child, config.replace(port=port), spec, log_level, norm),
                 name=f"es-worker-{port}",
                 daemon=True,
             )
@@ -210,8 +227,10 @@ def _job_seeds(params: Sequence[np.ndarray], seeds: Sequence[int | None] | None)
     return list(seeds)
 
 
-def make_evaluator(config: EnvConfig, spec: MLPSpec, ports: Sequence[int] | None = None) -> Evaluator:
-    """In-process for one instance, one worker process per instance otherwise."""
+def make_evaluator(
+    config: EnvConfig, spec: MLPSpec, ports: Sequence[int] | None = None, norm: ObsNorm | None = None
+) -> Evaluator:
+    """In-process for one instance, one worker process per instance otherwise; `norm` applies to every job."""
     if ports and len(ports) > 1:
-        return ParallelEvaluator(config, ports, spec)
-    return SerialEvaluator(config.replace(port=ports[0]) if ports else config, spec)
+        return ParallelEvaluator(config, ports, spec, norm=norm)
+    return SerialEvaluator(config.replace(port=ports[0]) if ports else config, spec, norm)

@@ -1,0 +1,75 @@
+# Curriculum, map 3 of 3: A01, on map 2's network (train_control.md, step 5). configs/a01_road.yaml
+# pays the slide reward only in A01's two speedslide corners (680-950 m and 1090-1500 m) and has no
+# drift reward or fall check (the platform has barriers).
+#   python -m tmnf_rl.tools.train_seeded --config configs/ppo_curriculum_a01.yaml --run-dir runs/curriculum/3_a01
+# A01 is not loaded by command: put the A01 instances in a race on A01 (campaign menu) first.
+
+# The earlier maps stay in the batch. Ports are handed out in this order: over 8478-8485, A01 gets
+# 8478-8483, SpeedSlide 8484 and Level 3 8485; those two load their maps by themselves.
+maps:
+  a01: configs/a01_road.yaml
+  speedslide: configs/speedslide.yaml
+  level3: configs/level3.yaml
+map_weights: {a01: 6, speedslide: 1, level3: 1}
+# A01 only (every instance on A01): replace maps and map_weights with
+# env: configs/a01_road.yaml
+group: curriculum
+
+# Each map's rewards divided by a running std of its discounted returns: the critic sees returns of the
+# same scale on every map of the curriculum (the statistics move with the network to the next map).
+reward_scaling: true
+
+# Transfer: start from runs/curriculum/2_speedslide's network, normalization statistics, reward scales, map slots and optimizer.
+init_from: runs/curriculum/2_speedslide
+reset_optimizer: false     # true: a fresh Adam state
+reset_obs_norm: false      # true: fresh normalization statistics (they then adapt to this map from zero)
+# First the critic alone on the new map (actor frozen), until 50000 steps or an explained variance of
+# 0.8 on a fresh batch; these steps count in total_steps.
+critic_warmup_steps: 50000
+critic_warmup_lr: 0.001
+critic_warmup_ev: 0.8
+# Then PPO with the road and car encoders frozen for the first N steps (0 = off).
+freeze_encoders_steps: 0
+
+total_steps: 10000000  # Phase 4's runs plateaued at 24.42-24.43 s by ~5 M; extend with --resume <run> --total-steps N
+n_steps: 512           # per instance per iteration: 4096 steps per update with 8 instances
+
+learning_rate: 0.0001
+epochs: 10
+minibatches: 4
+gamma: 0.99
+gae_lambda: 0.95
+clip_coef: 0.1
+vf_coef: 0.5
+max_grad_norm: 0.5
+target_kl: null
+ent_coef: 0.001
+ent_coef_final: 0.001
+ent_anneal_steps: 0
+seed: 0
+
+# The road-and-car network: as in ppo_curriculum_level3.yaml (a transfer needs the same settings).
+network: simba
+width: 256
+blocks: 3
+expansion: 4
+road_channels: 64
+device: cuda
+torch_threads: 4
+
+obs_norm: true
+obs_norm_clip: 5.0
+obs_norm_share_road: true
+freeze_obs_norm: false
+
+eval_every: 25
+checkpoint_every: 100
+stop_after_finishes: 0
+collapse_window: 5
+
+ports: [8478, 8479, 8480, 8481, 8482, 8483, 8484, 8485]
+
+# No ES seed (distillation) or KL anchor: the transfer above is the starting point.
+seed_checkpoint: null
+distill_steps: 0
+kl_anchor_coef: 0.0

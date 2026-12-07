@@ -1,0 +1,87 @@
+# A01 alone, a fresh network, with the simplified reward (user's request, 2026-12-06):
+#   1. the true objective only: progress (0.1/m), time (-0.01/step) and the finish bonus, as in every run;
+#      every other shaping term is off (slide, speedslide, final-jump, landing and air-time rewards, the
+#      center-distance and wall penalties, the stall refund);
+#   2. ghost-time shaping: each step pays 10 x the seconds gained on the WR ghost (23.77 s) at the car's
+#      progress (maps/A01-Race-ground-ghost.npz, tmnf_rl.tools.build_ghost_times). It is potential-based
+#      (tmnf_rl.env.ghost): an episode's shaping adds up to 0, so it cannot change which policy is best and
+#      cannot be farmed; it only tells each step early whether it gained or lost time. A speedslide pays
+#      through the time it gains, not for the slide itself.
+#   python -m tmnf_rl.tools.train_seeded --config configs/ppo_a01_fresh_ghost.yaml --run-dir runs/a01_fresh/ghost
+# Game speed 10 (configs/a01_road.yaml): exact with 8 instances, unlike 20 (2026-12-06).
+# A01 is not loaded by command: put every instance in a race on A01 (campaign menu) first.
+env: configs/a01_road.yaml
+env_overrides:
+  # 2. ghost-time shaping. 10 per second gained (Claude's choice): 0.5 s lost on a section costs 5, the
+  # progress reward of 50 m. ghost_gamma must equal gamma below (a test checks it).
+  ghost_times: maps/A01-Race-ground-ghost.npz
+  ghost_reward_per_s: 10.0
+  ghost_gamma: 0.99
+  # 3. reversing out of the start block (user's request, 2026-12-06, after the first try reversed out of
+  # the start in every episode from iteration ~30 on): 2 per metre moved backward, 20x the progress
+  # reward, in the first 32 m of the line (one block). Behind the line's first point progress stays at 0,
+  # so reversing there was free.
+  reverse_penalty_per_m: 2.0
+  reverse_penalty_until_m: 32.0
+  # 1. everything else off
+  center_distance_penalty: 0.0
+  refund_stall_penalties: false
+  final_jump_from_m: null
+  landing_bonus: 0.0
+  finish_air_bonus_per_s: 0.0
+  slide_reward_per_kmh: 0.0
+  speedslide_reward_per_m: 0.0
+  wall_contact_penalty: 0.0
+  # Stop with an error if an instance is on another map: with a single map the env only warns.
+  strict_map: true
+group: a01_fresh
+
+# Rewards divided by a running std of the discounted returns, as in the curriculum runs.
+reward_scaling: true
+
+total_steps: 10000000  # extend with --resume <run> --total-steps N
+n_steps: 512           # per instance per iteration: 4096 steps per update with 8 instances
+
+learning_rate: 0.0001
+epochs: 10
+minibatches: 4
+gamma: 0.99
+gae_lambda: 0.95
+clip_coef: 0.1
+vf_coef: 0.5
+max_grad_norm: 0.5
+target_kl: null
+ent_coef: 0.001
+ent_coef_final: 0.001
+ent_anneal_steps: 0
+seed: 0
+
+# The road-and-car network, freshly initialized, as in ppo_a01_fresh_speedslide.yaml.
+network: simba
+width: 256
+blocks: 3
+expansion: 4
+road_channels: 64
+device: cuda
+torch_threads: 4
+# U-shaped Beta(0.5, 0.5) prior over the 21 steering levels, as in ppo_a01_fresh_speedslide.yaml.
+init_steer_beta: 0.5
+
+obs_norm: true
+obs_norm_clip: 5.0
+obs_norm_share_road: true
+freeze_obs_norm: false
+
+eval_every: 25
+checkpoint_every: 100
+stop_after_finishes: 0
+collapse_window: 5
+
+ports: [8478, 8479, 8480, 8481, 8482, 8483, 8484, 8485]   # python -m tmnf_rl.tools.launch --n 8
+
+# From scratch: no transfer, seed, distillation, warm-up or KL anchor.
+init_from: null
+seed_checkpoint: null
+distill_steps: 0
+critic_warmup_steps: 0
+kl_anchor_coef: 0.0

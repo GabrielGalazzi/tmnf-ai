@@ -21,8 +21,9 @@ from pathlib import Path
 import numpy as np
 
 from tmnf_rl.env import EnvConfig, TMNFEnv
-from tmnf_rl.es import MLPPolicy
+from tmnf_rl.nets.policies import load_policy
 from tmnf_rl.eval import random_actions, run_episode, tmi_input_script
+from tmnf_rl.eval.compare import check_fits
 
 from . import setup_logging
 
@@ -41,7 +42,7 @@ def main() -> None:
     args = parser.parse_args()
     setup_logging()
 
-    policy = MLPPolicy.load(args.policy)
+    policy = load_policy(args.policy)
     config_path = args.config or args.policy.parent / policy.meta.get("env_config", "env_config.yaml")
     if not config_path.exists():
         raise SystemExit(f"no env config at {config_path}; pass --config")
@@ -52,24 +53,25 @@ def main() -> None:
         overrides["game_speed"] = args.speed
     cfg = EnvConfig.from_yaml(config_path, **overrides)
     env = TMNFEnv(cfg)
-    if policy.spec.obs_size != env.observation_space.shape[0]:
-        raise SystemExit(
-            f"the policy expects {policy.spec.obs_size} observations but {config_path} gives "
-            f"{env.observation_space.shape[0]} (different lookahead_m or include_progress?)"
-        )
-    if policy.spec.n_actions != env.action_space.n:
-        raise SystemExit(
-            f"the policy has {policy.spec.n_actions} actions but {config_path} gives {env.action_space.n} "
-            f"(different analog_steer_step?)"
-        )
+    try:
+        check_fits(policy, env, args.policy, config_path)
+    except ValueError as err:
+        raise SystemExit(str(err)) from None
     recorded = policy.meta.get("result")
     origin = "".join(f", {key} {policy.meta[key]}" for key in ("generation", "iteration") if key in policy.meta)
-    print(f"{args.policy}: {policy.spec.n_params} parameters{origin}, env config {config_path}")
+    normalized = ", normalized inputs" if policy.norm is not None else ""
+    print(f"{args.policy}: {policy.spec.n_params} parameters{origin}{normalized}, env config {config_path}")
 
     seed = (recorded or {}).get("seed")
     clean = run_episode(env, policy, seed=args.seed if seed is None else seed)
     offset = f" (steer offset {env.first_steer_offset:+d})" if env.first_steer_offset is not None else ""
     print(f"clean start{offset}: {clean.summary()}, return {clean.total_reward:.2f}, {clean.steps} steps")
+    if clean.ghost_lead_s is not None:
+        print(f"  {clean.ghost_lead_s:+.2f} s against the reference ghost at the end (ghost-time reward "
+              f"{clean.ghost_reward:.2f})")
+    if clean.wall_hits_m:
+        penalty = f" (penalty {clean.wall_penalty:.2f})" if clean.wall_penalty else ""
+        print(f"  wall contact at {', '.join(f'{s:.0f}' for s in clean.wall_hits_m)} m{penalty}")
     if recorded:
         same = recorded["total_reward"] == clean.total_reward and tuple(recorded["actions"]) == clean.actions
         print("  identical to the episode recorded in training" if same else

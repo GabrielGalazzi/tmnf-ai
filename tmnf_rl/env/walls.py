@@ -4,15 +4,20 @@ TMInterface's plugin API has no raycast and exposes no block shapes, so the
 floor is modeled in 2D (x, z) as a raster, from the block list:
 
 - Floor cells: StadiumCircuit base and slope blocks, the road and platform
-  pieces they connect to, and the checkpoint ring (so rays see through the
-  jump), as full 32 m cells.
+  pieces they connect to, StadiumRamp, and the checkpoint ring (so rays see
+  through the jump), as full 32 m cells.
 - Border pieces (StadiumCircuitBorder*) are walls, except for a strip of
   border_floor_m along the floor they adjoin. Rounded border pieces add
   floor by distance from one corner of the piece (which corner depends on
   the direction; the straight walls meet them exactly with this table):
   StadiumCircuitBorderGTCurve2Out (2x2) within 32 m, GTCurve2In (2x2)
   beyond 64 m, CornerIn (1x1) beyond 32 m, each then plus the strip.
-  CornerOut gets the strip only (no evidence either way).
+  GTCurve4Out (4x4) within 96 m and GTCurve4In (4x4) beyond 128 m follow
+  the same rule (Out: 32 m x (size - 1), In: 32 m x size); on "TAS
+  Training - SpeedSlide" they meet the straight walls before and after the
+  curve exactly. Their footprints overlap by 2x2 cells, where the floor
+  needs both pieces' rule. CornerOut gets the strip only (no evidence
+  either way).
 - Only blocks connected to the cells the center line passes through count;
   heights are ignored, so route sections must not overlap in (x, z).
 
@@ -37,7 +42,7 @@ from .blocks import BLOCK_SIZE_M, Block
 from .centerline import Centerline
 from .geometry import left_of, normalize, xz
 
-FLOOR_PREFIXES = ("StadiumCircuit", "StadiumRoadMain", "StadiumPlatform", "StadiumCheckpointRing")
+FLOOR_PREFIXES = ("StadiumCircuit", "StadiumRoadMain", "StadiumPlatform", "StadiumCheckpointRing", "StadiumRamp")
 BORDER_PREFIX = "StadiumCircuitBorder"
 # Arc center of a rounded piece, as a corner of its footprint (0 or 1 footprint widths), by direction
 _OUT_CORNER = {0: (0, 1), 1: (0, 0), 2: (1, 0), 3: (1, 1)}
@@ -47,6 +52,8 @@ ARC_PIECES = {
     "StadiumCircuitBorderGTCurve2Out": (2, 32.0, True, _OUT_CORNER),
     "StadiumCircuitBorderGTCurve2In": (2, 64.0, False, _IN_CORNER),
     "StadiumCircuitBorderCornerIn": (1, 32.0, False, _IN_CORNER),
+    "StadiumCircuitBorderGTCurve4Out": (4, 96.0, True, _OUT_CORNER),
+    "StadiumCircuitBorderGTCurve4In": (4, 128.0, False, _IN_CORNER),
 }
 
 # Approximate wheel positions of the Stadium car, (forward, left) metres from its position,
@@ -85,6 +92,7 @@ class WallMap:
                     for j in range(size):
                         cells.setdefault((b.x + i, b.z + j), []).append(b)
         line_cells = {(int(x // BLOCK_SIZE_M), int(z // BLOCK_SIZE_M)) for x, z in xz(line.points)}
+        unmodeled = _unmodeled(blocks, line_cells - cells.keys())
         route = _connected(cells, line_cells & cells.keys())
         route_blocks = {b for c in route for b in cells[c]}
 
@@ -96,6 +104,8 @@ class WallMap:
         pz = origin[1] + (np.arange(shape[1]) + 0.5) * resolution
         floor = np.zeros(shape, dtype=bool)
         border = np.zeros(shape, dtype=bool)
+        arc = np.ones(shape, dtype=bool)  # rounded pieces' floor; where pieces overlap, every one's rule holds
+        arc_cover = np.zeros(shape, dtype=bool)
 
         def footprint(b: Block, size: int) -> tuple[slice, slice]:
             x0, z0 = b.x * BLOCK_SIZE_M, b.z * BLOCK_SIZE_M
@@ -113,9 +123,11 @@ class WallMap:
                 ox, oz = corners[b.dir]
                 cx, cz = (b.x + ox * size) * BLOCK_SIZE_M, (b.z + oz * size) * BLOCK_SIZE_M
                 d = np.hypot(px[fi, None] - cx, pz[None, fj] - cz)
-                floor[fi, fj] |= d <= radius if inside else d >= radius
+                arc[fi, fj] &= d <= radius if inside else d >= radius
+                arc_cover[fi, fj] = True
             elif not b.name.startswith(BORDER_PREFIX):
                 floor[fi, fj] = True
+        floor |= arc & arc_cover
 
         near = distance_transform_edt(~floor) * resolution <= border_floor_m
         floor |= near & border
@@ -129,6 +141,8 @@ class WallMap:
             "border_floor_m": border_floor_m,
             "line_points_off_floor": int((~on_floor).sum()),
             "line_off_floor_m": [round(float(off.min()), 1), round(float(off.max()), 1)] if len(off) else None,
+            # Blocks under the line that the model does not know (no floor there), by name: line cells
+            "unmodeled_blocks": unmodeled,
         }
         return wall_map
 
@@ -190,6 +204,21 @@ class WallMap:
 
 def _size(b: Block) -> int:
     return ARC_PIECES[b.name][0] if b.name in ARC_PIECES else 1
+
+
+def _unmodeled(blocks, cells: set[tuple[int, int]]) -> dict[str, int]:
+    """Names of the blocks (border pieces aside) in cells the line crosses without a modeled floor, with the
+    number of such cells each covers. Empty cells (the line in the air over a gap) are not listed."""
+    found: dict[str, set] = {}
+    for b in blocks:
+        if b.name.startswith(BORDER_PREFIX):
+            continue
+        size = _size(b)
+        for i in range(size):
+            for j in range(size):
+                if (b.x + i, b.z + j) in cells:
+                    found.setdefault(b.name, set()).add((b.x + i, b.z + j))
+    return {name: len(c) for name, c in sorted(found.items())}
 
 
 def _connected(cells, seeds) -> set[tuple[int, int]]:

@@ -27,5 +27,30 @@ map name and uid; the environment warns if the loaded map does not match.
   `python -m tmnf_rl.tools.build_walls Example_replay.gbx --centerline maps/A01-Race-ground.npy --plot maps/A01-Race-walls.png`.
   `A01-Race-walls.png` draws it like the game's top view (x up, z right). The
   rules and their calibration are in `tmnf_rl/env/walls.py`.
+- `Level3.npy` (curriculum map 1, `configs/level3.yaml`, 1906.0 m): from
+  sigN|Miki.hm's 41.06 s replay of "Level 3"
+  (`Tracks/Replays/Downloaded/Level 3.Replay.gbx`, also at the repo root;
+  author 41.93 s), on the platform at 25.3 m all lap. Not exix's faster
+  40.42 s run: it jumps a 15 m grass gap near 300 m and skips a U-shaped
+  section (145 m shorter), a shortcut the user ruled out.
+- `Level3-walls.npz` / `.png`: traced from `Level3-topview.png` (the user's
+  screenshot of the whole map from above) by `walls_from_image`, registered
+  with Miki's line and the user's 65.25 s replay
+  (`Replays/Autosaves/Galazzi_Level 3.Replay.gbx`): 1.3226 px/m, rotated
+  -0.03 degrees, image right = +x and down = +z; 98% of both lines on the
+  platform. The platform is a strip 18.5-20 m wide (17-20 m, 10-90%),
+  centered on block centers or block boundaries. The map stacks
+  overlapping `StadiumCircuitBase` pieces (up to three per cell, several
+  directions, y=2 and y=3), so its block list cannot give those edges
+  (`build_walls` would model whole cells). Miki's car overhangs the edge at
+  366 m and 1648-1652 m (10 line points off the floor, where the road
+  tensor reads 0 m to the walls).
+- `SpeedSlide.npy` (curriculum map 2, `configs/speedslide.yaml`, 1346.0 m):
+  from a 13.79 s replay of "TAS Training - SpeedSlide"
+  (`Tracks/Replays/Downloaded/TAS Training - SpeedSlide.Replay.Gbx`; author
+  13.92 s): down the start slope, turbos, a speedslide through a 4x4 GT curve
+  (2.3-4 degrees of slip, 472 -> 506 km/h), the road, then a jump from the
+  ramp at ~940 m to the finish road 96 m up (the line flies 943-1290 m).
+  `SpeedSlide-walls.npz`: every point on the floor except that flight.
 - `toy90.npy`: from the author run of `90 degree test track`
   (`Autosaves/Galazzi_Unnamed.Replay.gbx`), so also a racing line.

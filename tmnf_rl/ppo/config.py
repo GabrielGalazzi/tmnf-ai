@@ -10,12 +10,14 @@ import yaml
 from tmnf_rl.env.config import EnvConfig
 
 KL_ANCHOR_SCHEDULES = ("linear", "exponential")
+NETWORKS = ("mlp", "simba")
+DEVICES = ("cpu", "cuda", "auto")
 _EXP_DECAY_RATE = 5.0  # of the exponential KL anchor schedule, see Phase4Config.kl_anchor_coef_at
 
 
 @dataclass(frozen=True)
 class PPOConfig:
-    env: str  # environment config: YAML of EnvConfig fields
+    env: str | None = None  # environment config: YAML of EnvConfig fields (a Phase 4 config may give `maps` instead)
     env_overrides: dict = field(default_factory=dict)  # EnvConfig fields changed for training only
     ports: tuple[int, ...] | None = None  # one per game instance; None = the env config's port
 
@@ -44,9 +46,41 @@ class PPOConfig:
     # hidden layers and its own weights.
     hidden: tuple[int, ...] = (64, 64)
     activation: str = "tanh"
+    # network: "mlp" (hidden, activation above) or "simba" (Phase 5, Stage 2; needs the road observation):
+    # separate actor and critic, each with a road encoder (Conv1D(8 -> road_channels, k3) -> Conv1D(k3,
+    # stride 2) -> Linear width), a car encoder (MLP -> width), LayerNorm + Linear, `blocks` pre-LayerNorm
+    # residual blocks (width -> expansion x width -> width, ReLU) and a final LayerNorm. 256/3/4/64: about
+    # 2.0 M parameters per network (tmnf_rl.nets.simba).
+    network: str = "mlp"
+    width: int = 256
+    blocks: int = 3
+    expansion: int = 4
+    road_channels: int = 64
+    # Initial steering distribution of a fresh actor (None = uniform over the actions): the actor's output
+    # bias is the log of a symmetric Beta(init_steer_beta, init_steer_beta) over the steering levels
+    # (ActionSet.steer_prior, throttles equal), and the head's small initial weights leave that the
+    # starting policy in every state. Below 1 the levels get likelier toward full lock on both sides
+    # (0.5 with 21 levels: 14.0% for each full lock, 3.0% for straight); 1 is uniform. Fresh networks
+    # only: a transfer (init_from) or a distilled seed brings its own actor.
+    init_steer_beta: float | None = None
+    # Where the learner runs: "cpu", "cuda" (falls back to the CPU with a warning when there is no GPU) or
+    # "auto". The rollout workers always run the actor in numpy on the CPU.
+    device: str = "cpu"
     # Learner threads (the games wait during the update). 2048 samples x 10 epochs take ~0.25 s
     # at 64x64 on any thread count; at 256x256, 0.77 s on 1 thread and 0.51 s on 4.
     torch_threads: int = 1
+
+    # Observation normalization: running mean and std of the continuous inputs (the schema's kinds,
+    # tmnf_rl.env.schema; binary and one-hot inputs pass unchanged), applied to both networks as
+    # (obs - mean) / std clipped to +-obs_norm_clip. The learner merges each batch into the
+    # statistics after the update, and the workers get them with the weights every iteration.
+    # obs_norm_share_road: the road tensor's points share one statistic per road feature (its
+    # convolution shares weights along the points); false = one per entry. freeze_obs_norm: stop
+    # updating them (the saved statistics stay in use). Off = Phase 2-4 behaviour.
+    obs_norm: bool = False
+    obs_norm_clip: float = 5.0
+    obs_norm_share_road: bool = True
+    freeze_obs_norm: bool = False
 
     # Bookkeeping
     eval_every: int = 5  # greedy episode on every instance every N iterations (0 = only after the last)
@@ -62,6 +96,16 @@ class PPOConfig:
             raise ValueError("gamma must be in (0, 1] and gae_lambda in [0, 1]")
         if self.ent_anneal_steps < 0:
             raise ValueError("ent_anneal_steps must be 0 (no annealing) or positive")
+        if self.obs_norm_clip <= 0:
+            raise ValueError(f"obs_norm_clip must be positive, got {self.obs_norm_clip}")
+        if self.init_steer_beta is not None and self.init_steer_beta <= 0:
+            raise ValueError(f"init_steer_beta must be positive (or null for uniform), got {self.init_steer_beta}")
+        if self.network not in NETWORKS:
+            raise ValueError(f"network must be one of {NETWORKS}, got {self.network!r}")
+        if self.device not in DEVICES:
+            raise ValueError(f"device must be one of {DEVICES}, got {self.device!r}")
+        if not self.env and not getattr(self, "maps", None):
+            raise ValueError("set env, the environment config" + (" (or maps)" if hasattr(self, "maps") else ""))
 
     @classmethod
     def from_yaml(cls, path: str | Path, **overrides) -> PPOConfig:
@@ -177,6 +221,26 @@ class Phase4Config(PPOConfig):
     max_rollbacks: int = 3
     rollback_factor: float = 0.5
 
+    # Several maps (Phase 5, Stage 3): map label -> env config YAML, instead of `env`. Every map must give the
+    # same observation schema; the first is the primary map (env_config.yaml, best.npz, the laps in log.csv).
+    # map_weights: instances per map in proportion (e.g. {A01: 6, slide: 2} over 8 ports; default equal),
+    # given in the order of `maps`. Each instance must be in a race on its map: the run refuses a mismatch.
+    maps: dict = field(default_factory=dict)
+    map_weights: dict = field(default_factory=dict)
+    # Divide each map's rewards by a running std of its discounted returns, so that one map does not
+    # dominate the mixed batch (the statistics are saved with the run and carried over by a transfer).
+    reward_scaling: bool = False
+    # Transfer: start this new run from another run's state.pt (a run directory): weights, observation
+    # normalization, reward scales, map slots and optimizer state, as one bundle. The network settings must
+    # match it. reset_optimizer / reset_obs_norm start those afresh instead. critic_warmup_steps (above) may
+    # then warm up the critic on the new maps before PPO, with the actor frozen.
+    init_from: str | None = None
+    reset_optimizer: bool = False
+    reset_obs_norm: bool = False
+    # Freeze the road and car encoders (both networks; network: simba) for the first N PPO steps of the run,
+    # e.g. after a transfer, so that the new maps first train the trunk and heads.
+    freeze_encoders_steps: int = 0
+
     def __post_init__(self):
         super().__post_init__()
         if not self.group or Path(self.group).name != self.group:
@@ -202,11 +266,31 @@ class Phase4Config(PPOConfig):
             raise ValueError("collapse_threshold and max_rollbacks must not be negative, collapse_window at least 1")
         if not 0 < self.rollback_factor <= 1:
             raise ValueError(f"rollback_factor must be in (0, 1], got {self.rollback_factor}")
-        if self.seed_checkpoint is None and (self.distill_steps or self.critic_warmup_steps or self.kl_anchor_coef):
+        if self.seed_checkpoint is None and (self.distill_steps or self.kl_anchor_coef):
             raise ValueError(
-                "distill_steps, critic_warmup_steps and kl_anchor_coef need a seed_checkpoint; "
-                "set them to 0 for PPO from scratch"
+                "distill_steps and kl_anchor_coef need a seed_checkpoint; set them to 0 for PPO from scratch"
             )
+        if self.critic_warmup_steps and not (self.seeded or self.init_from):
+            raise ValueError(
+                "critic_warmup_steps needs a seed_checkpoint or init_from (a trained actor); set it to 0 for PPO "
+                "from scratch (train_seeded --resume ... --critic-warmup N warms up an existing run's critic)"
+            )
+        if self.env and self.maps:
+            raise ValueError("set env or maps, not both")
+        for label in self.map_weights:
+            if label not in self.maps:
+                raise ValueError(f"map_weights names {label!r}, which is not in maps ({sorted(self.maps)})")
+        if self.maps and self.seeded:
+            raise ValueError("a seeded run trains on one map: use env, not maps")
+        if self.init_from and self.seeded:
+            raise ValueError("init_from (transfer) and seed_checkpoint (distillation) exclude each other")
+        if self.init_steer_beta is not None and (self.init_from or self.seeded):
+            raise ValueError("init_steer_beta sets a fresh actor's starting distribution: not with init_from or "
+                             "seed_checkpoint, which bring their own actor")
+        if (self.reset_optimizer or self.reset_obs_norm) and not self.init_from:
+            raise ValueError("reset_optimizer and reset_obs_norm only apply to a transfer (init_from)")
+        if self.freeze_encoders_steps < 0:
+            raise ValueError("freeze_encoders_steps must not be negative")
         if self.seed_checkpoint is not None and not self.distill_steps:
             raise ValueError("a seeded run needs distill_steps: the actor learns the seed's actions from them")
         if self.seed_checkpoint is not None and self.match_total_budget:
@@ -215,6 +299,16 @@ class Phase4Config(PPOConfig):
     @property
     def seeded(self) -> bool:
         return self.seed_checkpoint is not None
+
+    def map_configs(self) -> dict[str, EnvConfig]:
+        """label -> env config (env_overrides applied): `maps`, or the single `env` (labelled by its file name)."""
+        if self.maps:
+            return {label: EnvConfig.from_yaml(path, **self.env_overrides) for label, path in self.maps.items()}
+        return {Path(self.env).stem: EnvConfig.from_yaml(self.env, **self.env_overrides)}
+
+    def env_config(self) -> EnvConfig:
+        """The primary map's env config."""
+        return next(iter(self.map_configs().values()))
 
     def rollback_scale(self, rollbacks: int) -> float:
         """What the learning rate and the clip range are multiplied by after `rollbacks` rollbacks."""

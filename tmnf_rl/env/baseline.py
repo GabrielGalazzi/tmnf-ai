@@ -27,7 +27,7 @@ class PursuitController:
     def __call__(self, obs: np.ndarray) -> int:
         speed = self.builder.forward_speed(obs)
         points = self.builder.lookahead_points(obs)
-        dists = self.builder.lookahead_m
+        dists = self.builder.lookahead_distances
 
         target = np.clip(self.lookahead_base_m + self.lookahead_per_mps * speed, dists[0], dists[-1])
         fwd, left = points[np.argmin(np.abs(dists - target))]

@@ -1,0 +1,89 @@
+# Stage 1 (road observation): configs/a01_x20.yaml with the road observation instead of the legacy
+# vector. Everything else equals a01_x20.yaml, so an A/B against the Phase 4 runs (runs/phase4,
+# trained on a01_x20.yaml) differs only in what the policy sees.
+#   observation: road -> car features in the car frame, the last 4 actions, 32 center-line points
+#   every 7 m ahead (224 m) with 8 features each, and the critic's progress + map one-hot.
+#   python -m tmnf_rl.tools.train_seeded prints the schema at the start of a run.
+
+
+# A01-Race, with the center line taken from a replay:
+#   python -m tmnf_rl.tools.centerline_from_replay Example_replay.gbx   -> maps/A01-Race.npy
+# then lowered onto the road after the checkpoint ring -> maps/A01-Race-ground.npy (see maps/README.md).
+# Every key is a field of tmnf_rl.env.config.EnvConfig; omitted keys use its defaults.
+
+centerline: maps/A01-Race-ground.npy
+# Load A01 from the campaign menu before connecting. To load it by command instead,
+# put the map file under Documents/TrackMania/Tracks and give its path here.
+map: null
+
+step_ms: 50
+game_speed: 10.0  # 20 was not deterministic with 8 instances (2026-12-06); 12 was the fastest that stayed exact
+max_episode_ms: 60000   # bronze is 38.03 s
+
+no_progress_ms: 2000
+max_center_distance_m: 25.0  # the replay follows a racing line, not the middle of the road
+# The replay's line flies off the crest of the descent (360-457 m) and over the finish; a car
+# in the air is judged once it lands.
+off_track_while_airborne: false
+
+include_progress: false   # the road observation gives progress to the critic only
+# 4 rays, 45 degrees outward from each wheel, to the walls modeled from the map's blocks:
+#   python -m tmnf_rl.tools.build_walls Example_replay.gbx --centerline maps/A01-Race-ground.npy --plot maps/A01-Race-walls.png
+walls: maps/A01-Race-walls.npz
+ray_max_m: 50.0
+# Tilt (pitch and roll), angular velocity on all three axes, gear and turning rate: 49 -> 57 inputs.
+include_car_dynamics: true
+# Analog steering, full left to full right in steps of 10% of full lock: 21 levels x {accelerate,
+# coast, brake} = 63 actions. The WR ghost steers analog: a steady 81-89% through the first slide
+# zone and 68-75% through the second, which the left/right keys (0 or 100% per 50 ms) cannot hold.
+# The previous action in the observation becomes steering + throttle one-hot: 57 -> 52 inputs.
+analog_steer_step: 0.1
+
+# Road observation (tmnf_rl.env.schema): replaces lookahead_m and the previous action.
+observation: road
+road_points: 32          # center-line points ahead
+road_spacing_m: 7.0      # 32 x 7 m = 224 m, ~1.9 s at 120 m/s (lookahead_m reached 100 m)
+curvature_window_m: 5.0  # the racing line's curvature, averaged over 5 m around each point
+action_history: 4        # the last 4 actions (steering fraction + throttle one-hot each)
+max_maps: 8              # slots of the critic's map one-hot
+
+center_distance_penalty: 0.05  # per step at max_center_distance_m from the line (see toy90.yaml)
+refund_stall_penalties: true
+first_steer_noise: 0.00009     # +-0.009% of full lock on the first step's steering
+
+# Final jump: from the start of ramp block (16, 7, 5), the one behind the checkpoint ring at
+# (15, 10, 5), an airborne car earns 0.1 per metre it moves toward the finish in that step
+# (on top of the progress reward), and no center-distance penalty.
+final_jump_from_m: 1669.5
+final_jump_reward_per_m: 0.1
+# Crossing the finish within 0.1 s of touching down from a flight of 1 s or more that took off
+# in the final jump (or still in the air): the WR ghost lands about 0.1 s before the line.
+# Touchdown is seen at the next 50 ms control tick, so it may have been up to 0.15 s before.
+# 50 is five times the finish bonus and about a quarter of a whole lap's progress reward.
+landing_bonus: 50.0
+landing_window_ms: 100
+landing_min_air_ms: 1000
+
+# Slide zones: the two long left-hand corners, as areas the user drew on the wall map's top view
+# (2026-11-04; maps/A01-Race-slide-zones.png): every position inside counts, whatever line the car
+# takes. Polygons of world [x, z] vertices, traced from the drawing (accurate to ~2 m). The center line
+# runs through them at 717-982 m and 1107-1492 m; the WR ghost speedslides in both (385 -> 430 and
+# 453 -> 520 km/h). Before, slide_zones_m [680, 950] and [1090, 1500] of the line.
+# Every km/h gained in a zone above the fastest the car has been this episode earns 0.1 times
+# |slip angle| / 3 degrees (at most 1): the WR ghost holds 2.4-3.2 degrees of slip through both
+# corners, under 0.4 on the straights. The game's per-wheel sliding flag is not used: 3.45 M steps of
+# ppo_a01-20261031-101008 never learned to drift with it. The center-distance penalty still applies there.
+slide_zones_xz:
+  # first corner: blocks (25, 3, 21) -> (31, 3, 16), heading +7 -> -90 degrees
+  - [[1044, 479], [1022, 487], [1018, 500], [1018, 659], [1020, 662], [1018, 738],
+     [935, 739], [932, 741], [852, 746], [851, 723], [858, 689], [858, 631],
+     [913, 624], [913, 557], [926, 500], [964, 498], [1011, 488], [1032, 480]]
+  # second corner, down to the straight before the ramp: heading -89 -> -185 degrees
+  - [[1032, 265], [1029, 364], [1016, 366], [1014, 369], [950, 364], [909, 366],
+     [905, 341], [902, 277], [857, 280], [811, 289], [749, 288], [715, 284],
+     [720, 244], [713, 205], [710, 82], [811, 90], [892, 103], [1016, 103],
+     [1017, 133], [1030, 214]]
+slide_reward_per_kmh: 0.1
+slide_full_slip_deg: 3.0
+
+autologin: "1"                 # skips TMInterface's "Stay offline" notice (see toy90.yaml)

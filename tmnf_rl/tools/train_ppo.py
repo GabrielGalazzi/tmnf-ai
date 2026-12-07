@@ -16,6 +16,8 @@ import argparse
 import time
 from pathlib import Path
 
+from tmnf_rl.env import TMNFEnv
+from tmnf_rl.nets.policies import describe_spec
 from tmnf_rl.ppo import PPOConfig, make_collector
 
 from . import setup_logging
@@ -63,9 +65,15 @@ def main() -> None:
 
     ports = args.ports or (list(cfg.ports) if cfg.ports else [env_cfg.port])
     spec = state.spec
+    print(TMNFEnv(env_cfg).schema.describe())  # loads the center line and walls, does not connect
+    if state.agent.normalized:
+        frozen = " (frozen)" if cfg.freeze_obs_norm else ""
+        print(f"observation normalization{frozen}: running mean/std of the continuous inputs, clip "
+              f"{cfg.obs_norm_clip:g}, {int(state.agent.norm_count.max().item()) if len(state.agent.norm_count) else 0} "
+              "samples so far")
     print(f"ppo, {cfg.n_steps} steps x {len(ports)} instance(s) = {cfg.n_steps * len(ports)} per iteration, "
-          f"{spec.n_params} policy parameters ({spec.obs_size} -> {' -> '.join(map(str, spec.hidden))} -> "
-          f"{spec.n_actions}), port(s) {' '.join(map(str, ports))}")
+          f"{spec.n_params} policy parameters ({describe_spec(spec)}), "
+          f"{state.agent.value_spec.n_params} critic parameters on {state.agent.device}, critic input {state.agent.critic_obs_size}, port(s) {' '.join(map(str, ports))}")
 
     collector = make_collector(env_cfg, spec, ports)
     try:

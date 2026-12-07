@@ -45,14 +45,39 @@ Run directory (runs/<group>/<config name>-<date>-<time>):
     seed.npz                             a copy of the seed checkpoint (seeded runs)
     distill_data.npz                     the labelled states (obs, labels)
     distilled.npz                        the actor right after distillation: the KL anchor
+    env_<label>.yaml                     every map's env config (several maps; env_config.yaml is the first's)
     log.csv                              one row per iteration; column phase: distill, baseline, warmup or ppo
+    map_log.csv                          one row per map per iteration (Phase 5)
     policy.npz, policy_iNNNN.npz         the actor after the latest / every checkpoint_every-th PPO iteration
     best.npz                             the best greedy episode so far, the distilled baseline included
+    best_<label>.npz                     the same per map (several maps)
     last_good.pt                         the networks the collapse guard last accepted (seeded runs)
     state.pt                             networks, optimizer, counters and phase, for resuming
 
 Resuming continues where the run stopped, in any phase; as in Phase 2, the
 episodes in progress start over.
+
+Phase 5, Stage 3 (any run without a seed):
+
+- Several maps (`maps`, tmnf_rl.ppo.maps): every instance plays its map,
+  one learner trains on the mixed batch, and every instance refuses to run
+  on another map. map_log.csv gets one row per map per iteration
+  (completion, laps, section times, slide metrics, greedy episodes, reward
+  scale), and every map its best_<label>.npz; log.csv's laps and best.npz
+  are the primary (first) map's. Laps only count from the race start.
+- Reward scaling (`reward_scaling`): each map's rewards are divided by a
+  running std of its discounted returns before GAE.
+- Transfer (`init_from`): a new run starts from another run's weights,
+  normalization, reward scales, map slots and optimizer, optionally with a
+  fresh optimizer or fresh normalization, a critic warm-up on the new maps
+  (critic_warmup_steps, the warm-up of step 4) and frozen encoders for the
+  first freeze_encoders_steps PPO steps.
+- A critic warm-up can also be added when resuming (start_warmup).
+
+Observation normalization (obs_norm), as in tmnf_rl.ppo.trainer: the
+statistics are merged from every PPO batch after its update, and from the
+distillation data before distillation; they stay fixed during the critic
+warm-up, whose actor is frozen.
 """
 
 from __future__ import annotations
@@ -76,14 +101,16 @@ import yaml
 from torch import nn
 
 from tmnf_rl.env import EnvConfig, TMNFEnv
-from tmnf_rl.es.policy import MLPPolicy, MLPSpec
+from tmnf_rl.es.policy import MLPPolicy
+from tmnf_rl.nets.policies import describe_spec, load_policy, spec_to_dict
 from tmnf_rl.es.trainer import _append_csv, _duration, _plain, check_instances_agree
 from tmnf_rl.eval.compare import summarize
 from tmnf_rl.eval.rollout import EpisodeResult
 
 from .agent import ActorCritic, frozen_policy
-from .collector import Collector
+from .collector import Collector, Segment
 from .config import Phase4Config
+from .maps import MapPlan, RewardScaler, build_plan
 from .seed import Seed, describe, es_run_budget, label_smoothing_for_entropy, load_seed
 from .trainer import (
     _SHUFFLE,
@@ -92,10 +119,18 @@ from .trainer import (
     _progress_line,
     _seed,
     eval_seed,
+    final_air_seconds,
+    ghost_leads,
+    initial_agent,
+    load_agent,
+    load_state_file,
     make_batch,
     make_optimizer,
+    policy_spec,
     ppo_update,
     rollout_seed,
+    speedslide_ratios,
+    update_obs_norm,
 )
 
 log = logging.getLogger(__name__)
@@ -106,6 +141,7 @@ DISTILL_DATA_FILE = "distill_data.npz"
 DISTILLED_FILE = "distilled.npz"
 LAST_GOOD_FILE = "last_good.pt"
 GROUP_FILE = "group.json"
+MAP_LOG_FILE = "map_log.csv"
 
 # Seed keys after tmnf_rl.ppo.trainer's (rollouts 1, greedy episodes 2, shuffles 3).
 _WARMUP, _BASELINE, _DISTILL, _DISTILL_SPLIT = 4, 5, 6, 7
@@ -128,9 +164,17 @@ class SeededState(TrainState):
     guard_baseline: float | None = None  # the completion rate the collapse guard holds the run to
     window: list = field(default_factory=list)  # [finished, ended] of the latest PPO iterations
     rollbacks: int = 0
+    warmup_until: int = 0  # warmup_steps at which the critic warm-up ends (0: cfg.critic_warmup_steps)
+    reward_stats: dict = field(default_factory=dict)  # map key -> [count, mean, var] of discounted returns
+    map_best_lap_ms: dict = field(default_factory=dict)  # map label -> fastest lap from the race start
+    map_best_return: dict = field(default_factory=dict)  # map label -> best greedy return (best_<label>.npz)
+    transferred_from: str | None = None  # the state.pt this run started from (init_from)
+    ppo_optimizer_state: dict | None = None  # PPO's optimizer, kept aside during a warm-up (saved separately)
 
 
-_STATE_FIELDS = tuple(f.name for f in fields(SeededState) if f.name not in ("agent", "optimizer"))
+_STATE_FIELDS = tuple(
+    f.name for f in fields(SeededState) if f.name not in ("agent", "optimizer", "ppo_optimizer_state")
+)
 
 
 @dataclass
@@ -207,49 +251,141 @@ def start_run(cfg: Phase4Config, env_cfg: EnvConfig, run_dir: Path) -> tuple[Pha
     seed: Seed | None = None
     if cfg.seeded:
         seed = load_seed(cfg.seed_checkpoint, env_cfg, cfg.seed_env_config)
-    env = TMNFEnv(env_cfg)  # loads the center line, does not connect
-    spec = MLPSpec(env.observation_space.shape[0], int(env.action_space.n), cfg.hidden, cfg.activation)
-    agent = ActorCritic.initial(spec, cfg.seed)
+    map_configs = cfg.map_configs() if cfg.maps else {Path(cfg.env).stem: env_cfg}
+    env = TMNFEnv(next(iter(map_configs.values())))  # loads the center line, does not connect
+    source = load_transfer(cfg, env) if cfg.init_from else None
+    agent = source["agent"] if source else initial_agent(cfg, env)
+    if cfg.freeze_encoders_steps:
+        agent.encoder_parameters()  # raises for the MLP, which has no encoders
+    plan, slots = build_plan(map_configs, cfg.map_weights, len(map_configs), source["map_slots"] if source else {})
 
     run_dir.mkdir(parents=True, exist_ok=False)
-    save_configs(run_dir, cfg, env_cfg)
+    save_configs(run_dir, cfg, plan.primary.config)
+    if cfg.maps:
+        for m in plan.maps:
+            _write_config(run_dir / f"env_{m.label}.yaml", m.config)
     es_run = None
     if seed is not None:
         shutil.copyfile(seed.path, run_dir / SEED_FILE)
         es_run = es_run_budget(seed)
         _write_group(group_dir, run_dir, cfg, es_run)
-    write_metadata(run_dir, cfg, env_cfg, seed, es_run, budget)
+    write_metadata(run_dir, cfg, plan.primary.config, seed, es_run, budget)
+    _update_metadata(
+        run_dir, observation=env.schema.as_list(),
+        maps={m.label: {"key": m.key, "slot": slots[m.key], "weight": cfg.map_weights.get(m.label, 1.0),
+                        "env_config": f"env_{m.label}.yaml" if cfg.maps else "env_config.yaml"} for m in plan.maps},
+        transfer=None if source is None else {
+            "from": source["path"], "map_slots": source["map_slots"], "reset_optimizer": cfg.reset_optimizer,
+            "reset_obs_norm": cfg.reset_obs_norm, "optimizer_loaded": source["optimizer"] is not None,
+            "critic_warmup_steps": cfg.critic_warmup_steps, "freeze_encoders_steps": cfg.freeze_encoders_steps,
+        },
+    )
     phase = "distill" if seed is not None else "ppo"
-    state = SeededState(agent, make_ppo_optimizer(cfg, agent), phase=phase)
+    state = SeededState(agent, make_ppo_optimizer(cfg, agent), phase=phase, map_slots=slots,
+                        obs_schema=env.schema.as_list())
+    if source is not None:
+        state.transferred_from = source["path"]
+        state.reward_stats = {k: v for k, v in source["reward_stats"].items() if k in slots}
+        if source["optimizer"] is not None:
+            state.optimizer.load_state_dict(source["optimizer"])
+        if cfg.critic_warmup_steps:
+            start_warmup(cfg, state, cfg.critic_warmup_steps)
     save_state(run_dir, state)
     return cfg, state
+
+
+def load_transfer(cfg: Phase4Config, env: TMNFEnv) -> dict:
+    """The bundle a transfer starts from (cfg.init_from: a run directory or its state.pt), checked to fit.
+
+    Returns the agent (normalization reset with reset_obs_norm), the source's map slots and reward scales,
+    and its PPO optimizer state (None with reset_optimizer, or if the source never reached PPO).
+    """
+    path = Path(cfg.init_from)
+    path = path / "state.pt" if path.is_dir() else path
+    if not path.exists():
+        raise ValueError(f"init_from: {path} does not exist")
+    data = load_state_file(path)
+    agent = load_agent(data, cfg.device)
+    expected = policy_spec(cfg, env)
+    if spec_to_dict(agent.spec) != spec_to_dict(expected):
+        raise ValueError(f"init_from: {path} holds the network {describe_spec(agent.spec)}, but this config and env "
+                         f"build {describe_spec(expected)}: use the same network settings and observation")
+    counters = data["counters"]
+    schema = counters.get("obs_schema")
+    if agent.critic_obs_size != env.observation_space.shape[0] or (schema is not None and schema != env.schema.as_list()):
+        raise ValueError(f"init_from: {path} was trained on another observation schema than this run's maps give")
+    if agent.normalized != cfg.obs_norm:
+        raise ValueError(f"init_from: {path} {'has' if agent.normalized else 'has no'} observation normalization; "
+                         f"set obs_norm: {str(agent.normalized).lower()}")
+    if cfg.reset_obs_norm:
+        agent.reset_obs_norm()
+    optimizer = None
+    if not cfg.reset_optimizer:
+        optimizer = data["optimizer"] if counters.get("phase", "ppo") == "ppo" else data.get("ppo_optimizer")
+        if optimizer is None:
+            log.warning("init_from: %s stopped before PPO; the optimizer starts afresh", path)
+    log.info("transfer from %s: %s, maps %s%s%s", path, describe_spec(agent.spec), counters.get("map_slots", {}),
+             ", fresh optimizer" if optimizer is None else "", ", fresh normalization" if cfg.reset_obs_norm else "")
+    return {"agent": agent, "map_slots": dict(counters.get("map_slots", {})),
+            "reward_stats": dict(counters.get("reward_stats", {})), "optimizer": optimizer, "path": str(path)}
+
+
+def start_warmup(cfg: Phase4Config, state: SeededState, steps: int) -> None:
+    """Switches to a critic warm-up of `steps` steps (actor frozen); PPO's optimizer state is kept for after it."""
+    if state.phase == "ppo":
+        state.ppo_optimizer_state = copy.deepcopy(state.optimizer.state_dict())
+    state.phase = "warmup"
+    state.warmup_until = state.warmup_steps + steps
+    state.optimizer = make_warmup_optimizer(cfg, state.agent)
+
+
+def run_map_configs(run_dir: Path, cfg: Phase4Config) -> dict[str, EnvConfig]:
+    """label -> env config as saved in the run directory (map slots resolved)."""
+    if cfg.maps:
+        return {label: EnvConfig.from_yaml(run_dir / f"env_{label}.yaml") for label in cfg.maps}
+    return {Path(cfg.env).stem: EnvConfig.from_yaml(run_dir / "env_config.yaml")}
+
+
+def make_plan(cfg: Phase4Config, run_dir: Path, state: SeededState, n_instances: int) -> MapPlan:
+    """The run's maps and which instance plays which (cfg.map_weights over n_instances)."""
+    plan, slots = build_plan(run_map_configs(run_dir, cfg), cfg.map_weights, n_instances, state.map_slots)
+    state.map_slots = slots
+    return plan
 
 
 def load_run(run_dir: Path) -> tuple[Phase4Config, EnvConfig, SeededState]:
     cfg = Phase4Config.from_yaml(run_dir / CONFIG_FILE)
     env_cfg = EnvConfig.from_yaml(run_dir / "env_config.yaml")
-    data = torch.load(run_dir / "state.pt", weights_only=True)
-    agent = ActorCritic(MLPSpec(**data["spec"]))
-    agent.load_state_dict(data["agent"])
+    data = load_state_file(run_dir / "state.pt")
+    agent = load_agent(data, cfg.device)
     counters = data["counters"]
     warmup = counters["phase"] == "warmup"
     optimizer = make_warmup_optimizer(cfg, agent) if warmup else make_ppo_optimizer(cfg, agent)
     optimizer.load_state_dict(data["optimizer"])
-    return cfg, env_cfg, SeededState(agent, optimizer, **counters)
+    state = SeededState(agent, optimizer, **counters)
+    state.ppo_optimizer_state = data.get("ppo_optimizer")
+    return cfg, env_cfg, state
 
 
 def save_configs(run_dir: Path, cfg: Phase4Config, env_cfg: EnvConfig) -> None:
     for name, config in ((CONFIG_FILE, cfg), ("env_config.yaml", env_cfg)):
-        (run_dir / name).write_text(yaml.safe_dump(_plain_config(config), sort_keys=False))
+        _write_config(run_dir / name, config)
+
+
+def _write_config(path: Path, config) -> None:
+    path.write_text(yaml.safe_dump(_plain_config(config), sort_keys=False))
 
 
 def save_state(run_dir: Path, state: SeededState) -> None:
     data = {
-        "spec": dataclasses.asdict(state.spec),
+        "spec": spec_to_dict(state.spec),
+        "agent_config": state.agent.saved_config(),
         "agent": state.agent.state_dict(),
         "optimizer": state.optimizer.state_dict(),
         "counters": {name: getattr(state, name) for name in _STATE_FIELDS},
     }
+    if state.ppo_optimizer_state is not None:
+        data["ppo_optimizer"] = state.ppo_optimizer_state
     tmp = run_dir / "state.pt.tmp"
     torch.save(data, tmp)
     os.replace(tmp, run_dir / "state.pt")
@@ -327,7 +463,7 @@ def _result_summary(result: dict | None) -> dict | None:
 def load_anchor(run_dir: Path) -> nn.Sequential | None:
     """The frozen distilled actor, the KL anchor's reference (None before distillation or without a seed)."""
     path = run_dir / DISTILLED_FILE
-    return frozen_policy(MLPPolicy.load(path)) if path.exists() else None
+    return frozen_policy(load_policy(path)) if path.exists() else None
 
 
 # ---------------------------------------------------------------------- distillation and critic warm-up
@@ -347,14 +483,16 @@ def distill_actor(
     perm = rng.permutation(len(labels))
     n_val = max(1, round(len(labels) * cfg.distill_val_fraction))
     val, train = perm[:n_val], perm[n_val:]
-    x, y = torch.as_tensor(obs, dtype=torch.float32), torch.as_tensor(labels, dtype=torch.int64)
+    device = agent.device
+    x = torch.as_tensor(obs, dtype=torch.float32, device=device)
+    y = torch.as_tensor(labels, dtype=torch.int64, device=device)
     optimizer = torch.optim.Adam(agent.actor.parameters(), lr=cfg.distill_lr)
     losses = []
     for _ in range(cfg.distill_epochs):
         order = rng.permutation(train)
         total = 0.0
         for start in range(0, len(order), cfg.distill_batch_size):
-            idx = torch.as_tensor(order[start : start + cfg.distill_batch_size])
+            idx = torch.as_tensor(order[start : start + cfg.distill_batch_size], device=device)
             loss = F.cross_entropy(agent.logits(x[idx]), y[idx], label_smoothing=smoothing)
             optimizer.zero_grad()
             loss.backward()
@@ -364,6 +502,7 @@ def distill_actor(
     optimizer.zero_grad()  # leaves no gradients behind on the actor
 
     def measure(idx: np.ndarray) -> tuple[float, float, float]:
+        idx = torch.as_tensor(idx, device=device)
         with torch.no_grad():
             logits = agent.logits(x[idx])
             log_p = torch.log_softmax(logits, -1)
@@ -401,7 +540,7 @@ def critic_update(
     for _ in range(cfg.epochs):
         perm = rng.permutation(n)
         for start in range(0, n, size):
-            idx = torch.as_tensor(perm[start : start + size])
+            idx = torch.as_tensor(perm[start : start + size], device=batch.obs.device)
             value_loss = 0.5 * ((agent.value(batch.obs[idx]) - batch.returns[idx]) ** 2).mean()
             optimizer.zero_grad()
             value_loss.backward()
@@ -418,28 +557,77 @@ def critic_update(
 # ---------------------------------------------------------------------- training
 
 
-def train(cfg: Phase4Config, run_dir: Path, state: SeededState, collector: Collector) -> SeededState:
-    """Runs the remaining steps (distillation, baselines, warm-up, PPO) up to cfg.total_steps, updating state."""
+def train(
+    cfg: Phase4Config, run_dir: Path, state: SeededState, collector: Collector, plan: MapPlan | None = None
+) -> SeededState:
+    """Runs the remaining steps (distillation, baselines, warm-up, PPO) up to cfg.total_steps, updating state.
+
+    plan: which map every instance plays (make_plan); default: from the run directory, over the collector's
+    instances. The collector's instances must be on those maps, in that order (plan.configs(ports)).
+    """
     n = collector.n_instances
+    plan = plan or make_plan(cfg, run_dir, state, n)
+    if len(plan.instances) != n:
+        raise ValueError(f"the map plan has {len(plan.instances)} instances, the collector {n}")
     if state.env_steps == 0 and n > 1:
-        check_instances_agree(collector, state.agent.policy_params(), eval_seed(cfg, 0, 0))
+        _check_instances(cfg, state, collector, plan)
+    scaler = RewardScaler(cfg.gamma, state.reward_stats) if cfg.reward_scaling else None
     seed = MLPPolicy.load(run_dir / SEED_FILE) if cfg.seeded else None
     if state.phase == "distill":
         _distill(cfg, run_dir, state, collector, seed)
     if seed is not None and state.baseline is None:
         _measure_baselines(cfg, run_dir, state, collector, seed)
     while state.phase == "warmup":
-        _warmup_iteration(cfg, run_dir, state, collector)
+        _warmup_iteration(cfg, run_dir, state, collector, plan, scaler)
 
     if cfg.seeded and state.ppo_iteration == 0:
         _arm_guard(cfg, run_dir, state)
     # Measures the rolling completion rate in every run; holds a seeded one to the distilled policy's.
     guard = CompletionGuard(state.guard_baseline, cfg.collapse_threshold, cfg.collapse_window, state.window)
     anchor = load_anchor(run_dir)
+    if anchor is not None:
+        anchor = anchor.to(state.agent.device)
     while state.train_steps < cfg.total_steps:
-        if _ppo_iteration(cfg, run_dir, state, collector, anchor, guard):
+        if _ppo_iteration(cfg, run_dir, state, collector, anchor, guard, plan, scaler):
             break
     return state
+
+
+def _check_instances(cfg: Phase4Config, state: SeededState, collector: Collector, plan: MapPlan) -> None:
+    """Every instance plays the same greedy episode; the instances of each map must agree (and be on it)."""
+    params, norm = state.agent.policy_params(), state.agent.policy_norm()
+    if not plan.multi:
+        check_instances_agree(collector, params, eval_seed(cfg, 0, 0), norm)
+        return
+    results = collector.evaluate_on_all(params, eval_seed(cfg, 0, 0), norm)
+    for m in plan.maps:
+        group = [results[k] for k in plan.instances_of(m.label)]
+        if all(r == group[0] for r in group[1:]):
+            log.info("map %s: its %d instance(s) agree on the initial policy (%s)", m.label, len(group),
+                     group[0].summary())
+        else:
+            log.error("map %s: its instances disagree on the same policy (%s): check that they run the same map "
+                      "with the same settings", m.label, "; ".join(r.summary() for r in group))
+
+
+def _scaled_batch(cfg: Phase4Config, state: SeededState, segments: list[Segment], plan: MapPlan,
+                  scaler: RewardScaler | None):
+    """The PPO batch, every map's rewards divided by its reward scale with reward_scaling; and the scales."""
+    if scaler is None:
+        return make_batch(state.agent, segments, cfg.gamma, cfg.gae_lambda), {}
+    keys = [plan.by_label(label).key for label in plan.instances]
+    scaled, scales = scaler.scale(segments, keys)
+    return make_batch(state.agent, scaled, cfg.gamma, cfg.gae_lambda), scales
+
+
+def _set_encoders_frozen(cfg: Phase4Config, state: SeededState) -> bool:
+    """Freezes the encoders for the first freeze_encoders_steps PPO steps; returns whether they are frozen."""
+    if not cfg.freeze_encoders_steps:
+        return False
+    frozen = state.ppo_steps < cfg.freeze_encoders_steps
+    for p in state.agent.encoder_parameters():
+        p.requires_grad_(not frozen)
+    return frozen
 
 
 def _distill(cfg: Phase4Config, run_dir: Path, state: SeededState, collector: Collector, seed: MLPPolicy) -> None:
@@ -454,7 +642,7 @@ def _distill(cfg: Phase4Config, run_dir: Path, state: SeededState, collector: Co
         t0 = time.perf_counter()
         r = state.iteration
         segments = collector.collect(seed.params, cfg.n_steps, [_seed(cfg, _DISTILL, r, k) for k in range(n)],
-                                     spec=seed.spec, epsilon=cfg.distill_epsilon)
+                                     spec=seed.spec, epsilon=cfg.distill_epsilon, norm=seed.norm)
         new_obs = np.concatenate([s.obs for s in segments])
         obs = np.concatenate([obs, new_obs])
         labels = np.concatenate([labels, seed.logits(new_obs).argmax(axis=1).astype(np.int64)])
@@ -480,6 +668,8 @@ def _distill(cfg: Phase4Config, run_dir: Path, state: SeededState, collector: Co
         )
 
     t0 = time.perf_counter()
+    if cfg.obs_norm and not cfg.freeze_obs_norm:  # the actor learns on normalized inputs from the start
+        state.agent.update_obs_norm(torch.as_tensor(obs))
     report = distill_actor(state.agent, obs, labels, cfg, np.random.default_rng(_seed(cfg, _DISTILL_SPLIT)))
     state.wall_s += time.perf_counter() - t0
     report["seed_episodes"], report["seed_finished"] = state.distill_episodes, state.distill_finished
@@ -489,12 +679,13 @@ def _distill(cfg: Phase4Config, run_dir: Path, state: SeededState, collector: Co
     _update_metadata(run_dir, distillation=report)
     log.info(
         "distilled %d states into %s: held-out agreement with the seed %.1f%% (train %.1f%%), entropy %.3f nats "
-        "(target %.3f, label smoothing %.4f), loss %.4f", report["samples"], describe(state.spec),
+        "(target %.3f, label smoothing %.4f), loss %.4f", report["samples"], describe_spec(state.spec),
         100 * report["val_accuracy"], 100 * report["train_accuracy"], report["val_entropy"],
         report["target_entropy"], report["label_smoothing"], report["val_loss"],
     )
     if cfg.critic_warmup_steps > 0:
         state.phase, state.optimizer = "warmup", make_warmup_optimizer(cfg, state.agent)
+        state.warmup_until = state.warmup_steps + cfg.critic_warmup_steps
     else:
         state.phase, state.optimizer = "ppo", make_ppo_optimizer(cfg, state.agent)
     save_state(run_dir, state)
@@ -511,8 +702,8 @@ def _measure_baselines(
     results: list[EpisodeResult] = []
     for r in range(math.ceil(cfg.baseline_episodes / n)):
         seeds = [_seed(cfg, _BASELINE, r, k) for k in range(n)]
-        seed_results += collector.evaluate(seed.params, seeds, spec=seed.spec)
-        results += collector.evaluate(params, seeds)
+        seed_results += collector.evaluate(seed.params, seeds, spec=seed.spec, norm=seed.norm)
+        results += collector.evaluate(params, seeds, norm=state.agent.policy_norm())
     elapsed = time.perf_counter() - t0
     if not results:
         state.seed_baseline = state.baseline = {"episodes": 0}
@@ -538,12 +729,19 @@ def _measure_baselines(
     log.info("distilled actor, the same episodes: %s", summary.line())
 
 
-def _warmup_iteration(cfg: Phase4Config, run_dir: Path, state: SeededState, collector: Collector) -> None:
+def _warmup_iteration(
+    cfg: Phase4Config,
+    run_dir: Path,
+    state: SeededState,
+    collector: Collector,
+    plan: MapPlan,
+    scaler: RewardScaler | None,
+) -> None:
     t0 = time.perf_counter()
     it = state.iteration
     seeds = [_seed(cfg, _WARMUP, it, k) for k in range(collector.n_instances)]
-    segments = collector.collect(state.agent.policy_params(), cfg.n_steps, seeds)
-    batch = make_batch(state.agent, segments, cfg.gamma, cfg.gae_lambda)  # explained variance before training on it
+    segments = collector.collect(state.agent.policy_params(), cfg.n_steps, seeds, norm=state.agent.policy_norm())
+    batch, scales = _scaled_batch(cfg, state, segments, plan, scaler)  # explained variance before training on it
     stats = critic_update(state.agent, state.optimizer, batch, cfg, np.random.default_rng(_seed(cfg, _SHUFFLE, it)))
     stats["explained_variance"] = batch.explained_variance
     elapsed = time.perf_counter() - t0
@@ -557,25 +755,31 @@ def _warmup_iteration(cfg: Phase4Config, run_dir: Path, state: SeededState, coll
     state.env_steps += len(batch)
     state.episodes += len(episodes)
     state.wall_s += elapsed
-    _note_laps(state, episodes)
+    laps, _ = _lap_results(plan, segments, [])
+    _note_laps(state, laps)
 
     ev = batch.explained_variance
     reached = cfg.critic_warmup_ev is not None and ev >= cfg.critic_warmup_ev
-    done = reached or state.warmup_steps >= cfg.critic_warmup_steps
+    done = reached or state.warmup_steps >= (state.warmup_until or cfg.critic_warmup_steps)
     anomalies = sum(s.timing_anomalies for s in segments)
-    _append_csv(run_dir / "log.csv", _row("warmup", state, episodes, [], elapsed, len(batch), anomalies, stats))
+    _append_csv(run_dir / "log.csv", _row("warmup", state, episodes, [], elapsed, len(batch), anomalies, stats,
+                                          lap_episodes=laps))
+    _log_maps(run_dir, "warmup", state, plan, segments, [], scales)
     finished = sum(r.finished for r in episodes)
     log.info(
         "warm-up %d: steps %d/%d | %d episodes, finished %d | value loss %.4g, explained variance %.3f "
         "| entropy %.2f | %.1f s, %.0f steps/s",
-        it + 1, state.warmup_steps, cfg.critic_warmup_steps, len(episodes), finished, stats["value_loss"], ev,
-        stats["entropy"], elapsed, len(batch) / elapsed,
+        it + 1, state.warmup_steps, state.warmup_until or cfg.critic_warmup_steps, len(episodes), finished,
+        stats["value_loss"], ev, stats["entropy"], elapsed, len(batch) / elapsed,
     )
     if done:
         why = f"explained variance {ev:.3f} >= {cfg.critic_warmup_ev}" if reached else "step budget reached"
         log.info("critic warm-up done after %d steps (%s); PPO starts", state.warmup_steps, why)
         state.phase = "ppo"
         state.optimizer = make_ppo_optimizer(cfg, state.agent)
+        if state.ppo_optimizer_state is not None:  # a transfer's or a resumed run's optimizer, kept aside
+            state.optimizer.load_state_dict(state.ppo_optimizer_state)
+            state.ppo_optimizer_state = None
     save_state(run_dir, state)
 
 
@@ -627,6 +831,8 @@ def _ppo_iteration(
     collector: Collector,
     anchor: nn.Module | None,
     guard: CompletionGuard,
+    plan: MapPlan,
+    scaler: RewardScaler | None,
 ) -> bool:
     """One PPO iteration; returns whether the stop criterion was met."""
     t0 = time.perf_counter()
@@ -634,8 +840,9 @@ def _ppo_iteration(
     it = state.iteration
     guarding = guard.limit is not None and state.ppo_iteration < cfg.collapse_check_iterations
     before = _snapshot(state) if guarding else None  # the networks that play this iteration's rollouts
-    segments = collector.collect(state.agent.policy_params(), cfg.n_steps, [rollout_seed(cfg, it, k) for k in range(n)])
-    batch = make_batch(state.agent, segments, cfg.gamma, cfg.gae_lambda)
+    segments = collector.collect(state.agent.policy_params(), cfg.n_steps, [rollout_seed(cfg, it, k) for k in range(n)],
+                                 norm=state.agent.policy_norm())
+    batch, scales = _scaled_batch(cfg, state, segments, plan, scaler)
     if anchor is not None:
         with torch.no_grad():
             batch.anchor_log_probs = torch.log_softmax(anchor(batch.obs), -1)
@@ -646,7 +853,9 @@ def _ppo_iteration(
         group["lr"] = cfg.learning_rate * scale
     step_cfg = cfg.replace(clip_coef=cfg.clip_coef * scale) if scale != 1 else cfg
     rng = np.random.default_rng(_seed(cfg, _SHUFFLE, it))
+    frozen = _set_encoders_frozen(cfg, state)
     stats = ppo_update(state.agent, state.optimizer, batch, step_cfg, ent_coef, rng, kl_coef)
+    update_obs_norm(cfg, state.agent, batch)
 
     state.iteration += 1
     state.ppo_iteration += 1
@@ -656,18 +865,27 @@ def _ppo_iteration(
     last = state.train_steps >= cfg.total_steps
     evals: list[EpisodeResult] = []
     if last or (cfg.eval_every > 0 and state.ppo_iteration % cfg.eval_every == 0):
-        evals = collector.evaluate(state.agent.policy_params(), [eval_seed(cfg, state.iteration, k) for k in range(n)])
+        evals = collector.evaluate(state.agent.policy_params(), [eval_seed(cfg, state.iteration, k) for k in range(n)],
+                                   norm=state.agent.policy_norm())
     elapsed = time.perf_counter() - t0
 
     state.env_steps += len(batch) + sum(r.steps for r in evals)
     state.episodes += len(episodes) + len(evals)
     state.wall_s += elapsed
-    _note_laps(state, [*episodes, *evals])
+    lap_episodes, lap_evals = _lap_results(plan, segments, evals)
+    _note_laps(state, [*lap_episodes, *lap_evals])
     if evals:
-        best = max(evals, key=lambda r: r.total_reward)
+        primary = [evals[k] for k in plan.instances_of(plan.primary.label)] if plan.multi else evals
+        best = max(primary, key=lambda r: r.total_reward)
         if best.total_reward > state.best_return:
             state.best_return = best.total_reward
             _save_policy(run_dir / "best.npz", cfg, state, best)
+        if plan.multi:
+            for m in plan.maps:
+                best = max((evals[k] for k in plan.instances_of(m.label)), key=lambda r: r.total_reward)
+                if best.total_reward > state.map_best_return.get(m.label, -math.inf):
+                    state.map_best_return[m.label] = best.total_reward
+                    _save_policy(run_dir / f"best_{m.label}.npz", cfg, state, best, f"env_{m.label}.yaml")
         state.finish_streak = state.finish_streak + 1 if all(r.finished for r in evals) else 0
     result = evals[0] if evals else None
     _save_policy(run_dir / "policy.npz", cfg, state, result)
@@ -687,11 +905,19 @@ def _ppo_iteration(
                  learning_rate=cfg.learning_rate * scale, clip_coef=step_cfg.clip_coef)
     if anchor is not None:
         stats["kl_anchor_coef"] = kl_coef
+    if cfg.freeze_encoders_steps:
+        stats["encoders_frozen"] = float(frozen)
     anomalies = sum(s.timing_anomalies for s in segments) + sum(r.timing_anomalies for r in evals)
     _append_csv(run_dir / "log.csv",
-                _row("ppo", state, episodes, evals, elapsed, len(batch), anomalies, stats, window_rate, collapse))
+                _row("ppo", state, episodes, evals, elapsed, len(batch), anomalies, stats, window_rate, collapse,
+                     lap_episodes=lap_episodes, lap_evals=lap_evals))
+    maps_line = _log_maps(run_dir, "ppo", state, plan, segments, evals, scales)
     save_state(run_dir, state)
     line = _progress_line(cfg, state, episodes, evals, elapsed, len(batch), stats)
+    if plan.multi or scales:
+        line += f" | {maps_line}"
+    if frozen:
+        line += " | encoders frozen"
     if anchor is not None:
         line += f" | kl to distilled {stats['kl_anchor']:.4f} (coef {kl_coef:.3g})"
     if window_rate is not None:
@@ -721,7 +947,7 @@ def _on_collapse(
     if state.rollbacks >= cfg.max_rollbacks:
         log.warning("not rolling back: already did %d times (max_rollbacks)", state.rollbacks)
         return
-    good = torch.load(run_dir / LAST_GOOD_FILE, weights_only=True)
+    good = torch.load(run_dir / LAST_GOOD_FILE, weights_only=True, map_location=state.agent.device)
     state.agent.load_state_dict(good["agent"])
     state.optimizer.load_state_dict(good["optimizer"])
     state.rollbacks += 1
@@ -740,7 +966,9 @@ def _note_laps(state: SeededState, results: list[EpisodeResult]) -> None:
         state.best_lap_ms = min(laps)
 
 
-def _save_policy(path: Path, cfg: Phase4Config, state: SeededState, result: EpisodeResult | None) -> None:
+def _save_policy(
+    path: Path, cfg: Phase4Config, state: SeededState, result: EpisodeResult | None, env_config: str = "env_config.yaml"
+) -> None:
     state.agent.policy(
         {
             "source": "ppo",
@@ -751,7 +979,8 @@ def _save_policy(path: Path, cfg: Phase4Config, state: SeededState, result: Epis
             "ppo_steps": state.ppo_steps,
             "seed_checkpoint": cfg.seed_checkpoint,
             "config": _plain_config(cfg),
-            "env_config": "env_config.yaml",
+            "env_config": env_config,
+            **state.policy_meta(),
             "result": dataclasses.asdict(result) if result is not None else None,
         }
     ).save(path)
@@ -760,7 +989,7 @@ def _save_policy(path: Path, cfg: Phase4Config, state: SeededState, result: Epis
 # Columns after tmnf_rl.ppo.trainer's, the same in every row so that every kind of run shares one layout.
 _STAT_COLUMNS = (
     "policy_loss", "value_loss", "entropy", "approx_kl", "clipfrac", "epochs", "ent_coef", "explained_variance",
-    "kl_anchor", "kl_anchor_coef", "learning_rate", "clip_coef", "distill_accuracy",
+    "kl_anchor", "kl_anchor_coef", "learning_rate", "clip_coef", "distill_accuracy", "encoders_frozen",
 )
 
 
@@ -775,7 +1004,11 @@ def _row(
     stats: dict[str, float],
     window_rate: float | None = None,
     collapse: int | str = "",
+    lap_episodes: list[EpisodeResult] | None = None,
+    lap_evals: list[EpisodeResult] | None = None,
 ) -> dict:
+    """lap_episodes / lap_evals: the episodes whose finishes count as laps (the primary map's, from the race
+    start); default: all of them."""
     finished = sum(r.finished for r in episodes)
     row = {
         "phase": phase,
@@ -790,10 +1023,106 @@ def _row(
         "collapse": collapse,
         "rollbacks": state.rollbacks,
     }
+    if lap_episodes is not None:
+        laps = [r.finish_time_ms for r in lap_episodes if r.finished]
+        row["lap_min_ms"] = min(laps) if laps else ""
+    if lap_evals is not None:
+        laps = [r.finish_time_ms for r in lap_evals if r.finished]
+        row["eval_lap_ms"] = min(laps) if laps else ""
     for name in _STAT_COLUMNS:
         value = stats.get(name)
         row[name] = "" if value is None or math.isnan(value) else float(f"{value:.6g}")
     return row
+
+
+# ---------------------------------------------------------------------- per-map results
+
+
+def _lap_results(plan: MapPlan, segments: list[Segment], evals: list[EpisodeResult]):
+    """The primary map's training episodes from the race start, and its greedy episodes: what counts as laps."""
+    instances = plan.instances_of(plan.primary.label)
+    episodes = [e for k in instances for e in segments[k].episodes if e.start_index is None]
+    return episodes, [evals[k] for k in instances if k < len(evals)]
+
+
+def _sections(results: list[EpisodeResult]) -> tuple[list[float | None], list[int | None]]:
+    """Mean and best time of every section (between section marks, the last one up to the finish), over the
+    race-start episodes that completed it."""
+    durations: dict[int, list[int]] = {}
+    for r in results:
+        bounds = [0, *r.section_times_ms] + ([r.finish_time_ms] if r.finished else [])
+        for k in range(len(bounds) - 1):
+            if bounds[k] is not None and bounds[k + 1] is not None:
+                durations.setdefault(k, []).append(bounds[k + 1] - bounds[k])
+    n = max(durations) + 1 if durations else 0
+    return ([float(np.mean(durations[k])) if k in durations else None for k in range(n)],
+            [min(durations[k]) if k in durations else None for k in range(n)])
+
+
+def _log_maps(run_dir: Path, phase: str, state: SeededState, plan: MapPlan, segments: list[Segment],
+              evals: list[EpisodeResult], scales: dict) -> str:
+    """One map_log.csv row per map; returns a short summary for the console."""
+    parts = []
+    for m in plan.maps:
+        instances = plan.instances_of(m.label)
+        episodes = [e for k in instances for e in segments[k].episodes]
+        from_start = [e for e in episodes if e.start_index is None]
+        greedy = [evals[k] for k in instances if k < len(evals)]
+        laps = [r.finish_time_ms for r in [*from_start, *greedy] if r.finished]
+        if laps and min(laps) < state.map_best_lap_ms.get(m.label, math.inf):
+            state.map_best_lap_ms[m.label] = min(laps)
+        train_laps = [r.finish_time_ms for r in from_start if r.finished]
+        slips = [r.zone_slip_deg for r in episodes if r.zone_slip_deg is not None]
+        ratios = speedslide_ratios(episodes)
+        airs = final_air_seconds(episodes)
+        sec_mean, sec_min = _sections(from_start)
+        greedy_laps = [r.finish_time_ms for r in greedy if r.finished]
+        best = state.map_best_lap_ms.get(m.label)
+        _append_csv(run_dir / MAP_LOG_FILE, {
+            "phase": phase,
+            "iteration": state.iteration,
+            "ppo_iteration": state.ppo_iteration,
+            "train_steps": state.train_steps,
+            "map": m.label,
+            "key": m.key,
+            "slot": m.config.map_slot,
+            "instances": len(instances),
+            "episodes": len(episodes),
+            "finished": sum(r.finished for r in episodes),
+            "completion_rate": round(sum(r.finished for r in episodes) / len(episodes), 4) if episodes else "",
+            "race_start_episodes": len(from_start),
+            "lap_min_ms": min(train_laps) if train_laps else "",
+            "lap_mean_ms": round(float(np.mean(train_laps)), 1) if train_laps else "",
+            "best_lap_ms": best if best is not None else "",
+            "return_mean": round(float(np.mean([r.total_reward for r in episodes])), 4) if episodes else "",
+            "progress_mean": round(float(np.mean([r.progress for r in episodes])), 4) if episodes else "",
+            "slide_reward_mean": round(float(np.mean([r.slide_reward for r in episodes])), 4) if episodes else "",
+            "zone_slip_deg": round(float(np.mean(slips)), 3) if slips else "",
+            "drift_reward_mean": round(float(np.mean([r.drift_reward for r in episodes])), 4) if episodes else "",
+            "speedslide_reward_mean": round(float(np.mean([r.speedslide_reward for r in episodes])), 4) if episodes else "",
+            "speedslide_ratio": round(float(np.mean(ratios)), 3) if ratios else "",
+            "wall_hits_mean": round(float(np.mean([len(r.wall_hits_m) for r in episodes])), 3) if episodes else "",
+            "wall_penalty_mean": round(float(np.mean([r.wall_penalty for r in episodes])), 4) if episodes else "",
+            "ghost_reward_mean": round(float(np.mean([r.ghost_reward for r in episodes])), 4) if episodes else "",
+            "ghost_lead_s": round(float(np.mean(leads)), 3) if (leads := ghost_leads(episodes)) else "",
+            "final_air_s": round(float(np.mean(airs)), 3) if airs else "",
+            "fell": sum(r.reason == "fell" for r in episodes),
+            "wall_ends": sum(r.reason == "wall" for r in episodes),
+            "section_mean_ms": ";".join("" if v is None else f"{v:.0f}" for v in sec_mean),
+            "section_min_ms": ";".join("" if v is None else str(v) for v in sec_min),
+            "eval_runs": len(greedy),
+            "eval_finished": sum(r.finished for r in greedy) if greedy else "",
+            "eval_lap_ms": min(greedy_laps) if greedy_laps else "",
+            "eval_return": round(float(np.mean([r.total_reward for r in greedy])), 4) if greedy else "",
+            "reward_scale": round(scales[m.key], 6) if m.key in scales else "",
+        })
+        text = f"{m.label}: {sum(r.finished for r in episodes)}/{len(episodes)} finished"
+        if best is not None:
+            text += f", best {best / 1000:.2f} s"
+        if m.key in scales:
+            text += f", reward x{scales[m.key]:.3g}"
+        parts.append(text)
+    return " | ".join(parts)
 
 
 def run_summary(cfg: Phase4Config, state: SeededState) -> str:

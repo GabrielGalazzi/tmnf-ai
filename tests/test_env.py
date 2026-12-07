@@ -1,4 +1,5 @@
 import dataclasses
+import math
 
 import numpy as np
 import pytest
@@ -60,11 +61,14 @@ def test_handshake_configures_the_plugin(centerline_path):
         env.close()
 
 
-def test_loads_the_map_from_the_menus(centerline_path):
+def test_loads_the_map_from_the_menus(centerline_path, monkeypatch):
+    from tmnf_rl.env import tmnf_env
+
+    monkeypatch.setattr(tmnf_env, "WAKE_WAIT_S", 0.0)  # then wakes the window (test below)
     with FakeGame(in_race=False) as game:
         env = make(game, centerline_path, map="My Challenges/Fake.Challenge.Gbx")
         _, info = env.reset()
-        assert game.commands[-1] == 'map "My Challenges/Fake.Challenge.Gbx"'
+        assert [c for c in game.commands if c.startswith("map ")] == ['map "My Challenges/Fake.Challenge.Gbx"']
         assert info["race_time_ms"] == 0
         env.close()
 
@@ -211,6 +215,48 @@ def test_landing_bonus(centerline_path):
         EnvConfig(centerline=centerline_path, landing_bonus=50.0)
 
 
+def test_finish_air_bonus(centerline_path):
+    with FakeGame() as game:
+        env = make(game, centerline_path)
+        controller = PursuitController(env.obs_builder)
+        obs, _ = env.reset()
+        actions, progress = [], []
+        while True:
+            actions.append(controller(obs))
+            obs, reward, terminated, truncated, info = env.step(actions[-1])
+            progress.append(info["progress_m"])
+            if terminated or truncated:
+                break
+        assert info["reason"] == "finished" and info["final_air_ms"] == 0 and info["air_bonus"] == 0.0
+        env.close()
+        n = len(actions)  # the last step (index n - 1) finishes
+
+        def episode(*flights: range, jump_from: int = n - 40) -> tuple[float, dict]:
+            env = make(game, centerline_path, final_jump_from_m=progress[jump_from], finish_air_bonus_per_s=10.0)
+            env.reset()
+            for k, a in enumerate(actions):
+                game.airborne = any(k in f for f in flights)
+                _, reward, terminated, truncated, info = env.step(a)
+            game.airborne = False
+            env.close()
+            assert info["reason"] == "finished"
+            return reward, info
+
+        last, info = episode(range(n - 30, n - 2))  # 28 ticks in the air, touches down one step before the finish
+        assert info["final_air_ms"] == 1400 and info["air_bonus"] == pytest.approx(14.0)
+        assert last == pytest.approx(reward + 14.0)
+        _, info = episode(range(n - 30, n))  # crosses the line in the air: measured up to the finish
+        assert 1400 < info["final_air_ms"] <= 1450
+        assert info["air_bonus"] == pytest.approx(info["final_air_ms"] / 100)
+        _, info = episode(range(n - 30, n - 20), range(n - 15, n - 2))  # two flights: the longer one counts
+        assert info["final_air_ms"] == 650
+        _, info = episode(range(n - 30, n - 2), jump_from=n - 20)  # took off before the final jump
+        assert info["final_air_ms"] == 0 and info["air_bonus"] == 0.0
+
+    with pytest.raises(ValueError, match="final_jump_from_m"):
+        EnvConfig(centerline=centerline_path, finish_air_bonus_per_s=10.0)
+
+
 def test_slide_reward(centerline_path, tmp_path):
     accelerate, brake = action_index("straight", "accelerate"), action_index("straight", "brake")
     actions = [accelerate] * 20 + [brake] * 6 + [accelerate] * 20
@@ -300,6 +346,419 @@ def test_slide_reward_by_slip_angle(centerline_path):
         EnvConfig(centerline=centerline_path, slide_full_slip_deg=0.0)
 
 
+def test_perfect_speedslide_angle():
+    from tmnf_rl.env.speedslide import closeness, max_side_friction, perfect_slip_deg, surface_multiplier
+
+    # TM-AlgoCrack: perfect |lateral speed| = max side friction / 10, the friction 60 at 400 km/h, 55 from 500 on
+    assert perfect_slip_deg(400 / 3.6) == pytest.approx(math.degrees(math.atan(6.0 / (400 / 3.6))))
+    assert perfect_slip_deg(700 / 3.6) == pytest.approx(math.degrees(math.atan(5.5 / (700 / 3.6))))
+    assert max_side_friction(450) == pytest.approx(57.5) and max_side_friction(50) == 80
+    assert 3.08 < perfect_slip_deg(400 / 3.6) < 3.1 and 2.2 < perfect_slip_deg(510 / 3.6) < 2.25
+    # grass 0.15 and dirt 0.25 of the friction, every other surface 1; the wheels touching the ground only
+    asphalt, grass, dirt = 16, 2, 6
+    touching = np.array([1, 1, 0, 0], bool)
+    assert surface_multiplier(touching, np.array([asphalt, grass, dirt, dirt])) == pytest.approx(0.575)
+    assert surface_multiplier(np.ones(4, bool), np.array([dirt] * 4)) == pytest.approx(0.25)
+    assert surface_multiplier(np.zeros(4, bool), np.zeros(4, int)) == 0.0
+    v = 450 / 3.6
+    assert perfect_slip_deg(v, 0.5) == pytest.approx(math.degrees(math.atan(57.5 * 0.5 / 10 / v)))
+    # 1 at the angle (either side of the car), 0 with no slip and at twice the angle (tolerance 1)
+    assert closeness(-3.0, 3.0, 1.0) == closeness(3.0, 3.0, 1.0) == 1.0
+    assert closeness(1.5, 3.0, 1.0) == closeness(-4.5, 3.0, 1.0) == pytest.approx(0.5)
+    assert closeness(0.0, 3.0, 1.0) == closeness(7.0, 3.0, 1.0) == 0.0
+    assert closeness(2.25, 3.0, 0.5) == pytest.approx(0.5)
+
+
+def test_in_polygon():
+    from tmnf_rl.env.geometry import in_polygon
+
+    l_shape = np.array([[0, 0], [0, 10], [5, 10], [5, 5], [10, 5], [10, 0]], float)  # (x, z)
+    assert in_polygon(np.array([2.0, 8.0]), l_shape) and in_polygon(np.array([8.0, 2.0]), l_shape)
+    assert not in_polygon(np.array([8.0, 8.0]), l_shape)  # the notch
+    assert not in_polygon(np.array([-1.0, 5.0]), l_shape) and not in_polygon(np.array([5.0, 11.0]), l_shape)
+
+
+def _box_around(centerline_path: str, s0: float, s1: float, half_width: float = 10.0) -> tuple:
+    """A slide_zones_xz polygon around the line from s0 to s1 (on a straight): the same zone as [s0, s1]."""
+    from tmnf_rl.env.centerline import Centerline
+
+    line = Centerline.load(centerline_path)
+    a, b = line.point_at(s0)[[0, 2]], line.point_at(s1)[[0, 2]]
+    d = (b - a) / np.linalg.norm(b - a)
+    n = np.array([-d[1], d[0]]) * half_width
+    return tuple(tuple(float(c) for c in v) for v in (a + n, b + n, b - n, a - n))
+
+
+def test_slide_zones_as_polygons(centerline_path, tmp_path):
+    accelerate = action_index("straight", "accelerate")
+
+    def episode(game, **overrides):
+        env = make(game, centerline_path, slide_full_slip_deg=3.0, **overrides)
+        env.reset()
+        infos = []
+        for _ in range(50):
+            game.slip_deg = 2.0
+            infos.append(env.step(accelerate)[4])
+        game.slip_deg = 0.0
+        env.close()
+        return infos
+
+    with FakeGame() as game:
+        plain = episode(game)
+        zone = (plain[15]["progress_m"] + 0.01, plain[35]["progress_m"] + 0.01)
+        assert zone[1] < 140  # on the first straight
+        by_progress = episode(game, slide_zones_m=(zone,))
+        by_position = episode(game, slide_zones_xz=(_box_around(centerline_path, *zone),))
+    paid = [info["slide_reward"] for info in by_position]
+    assert paid == pytest.approx([info["slide_reward"] for info in by_progress])
+    assert sum(p > 0 for p in paid) >= 15 and paid[:16] == [0.0] * 16 and paid[36:] == [0.0] * 14
+    assert by_position[-1]["zone_slip_deg"] == pytest.approx(2.0)
+
+    polygon = _box_around(centerline_path, *zone)
+    path = tmp_path / "zones.yaml"
+    path.write_text(f"centerline: {centerline_path}\nslide_zones_xz:\n  - {[list(v) for v in polygon]}\n")
+    assert EnvConfig.from_yaml(path).slide_zones_xz == (polygon,)
+    with pytest.raises(ValueError, match="not both"):
+        EnvConfig(centerline=centerline_path, slide_zones_m=(zone,), slide_zones_xz=(polygon,))
+    with pytest.raises(ValueError, match="slide_zones_xz"):
+        EnvConfig(centerline=centerline_path, slide_zones_xz=(((0, 0), (1, 1)),))
+
+
+def test_speedslide_reward(centerline_path):
+    from tmnf_rl.env.speedslide import perfect_slip_deg
+
+    accelerate = action_index("straight", "accelerate")
+
+    def slip(k):  # degrees: under, near the angle, over (to the right), near the angle, in the air
+        return 1.0 if k < 30 else 2.5 if k < 45 else -9.0 if k < 50 else 2.5
+
+    def episode(game, **overrides):
+        env = make(game, centerline_path, **overrides)
+        env.reset()
+        infos, s = [], 0.0
+        for k in range(60):
+            game.slip_deg, game.airborne = slip(k), 55 <= k
+            _, _, terminated, _, info = env.step(accelerate)
+            assert not terminated
+            info["progress_step"], s = info["progress_m"] - s, info["progress_m"]
+            infos.append(info)
+        game.slip_deg, game.airborne = 0.0, False
+        env.close()
+        return infos
+
+    def expected(infos, rate, min_kmh, zone=None):
+        paid = []
+        for k, info in enumerate(infos):
+            ok = info["speed_kmh"] >= min_kmh and not info["airborne"]
+            if zone is not None:
+                ok = ok and zone[0] <= info["progress_m"] < zone[1]
+            perfect = perfect_slip_deg(info["speed_kmh"] / 3.6 * math.cos(math.radians(slip(k))))
+            share = max(0.0, 1 - abs(abs(slip(k)) - perfect) / perfect)
+            paid.append(rate * share * max(0.0, info["progress_step"]) if ok else 0.0)
+        return paid
+
+    with FakeGame() as game:
+        off = episode(game)
+        speeds = [info["speed_kmh"] for info in off]
+        min_kmh = speeds[20]  # the reward starts at step 20
+        everywhere = episode(game, speedslide_reward_per_m=0.4, speedslide_min_kmh=min_kmh)
+        zone = (off[25]["progress_m"] + 0.01, off[47]["progress_m"] + 0.01)
+        assert zone[1] < 140  # on the first straight
+        zoned = episode(game, speedslide_reward_per_m=0.4, speedslide_min_kmh=min_kmh,
+                        slide_zones_xz=(_box_around(centerline_path, *zone),))
+
+    paid = [info["speedslide_reward"] for info in everywhere]
+    assert paid == pytest.approx(expected(everywhere, 0.4, min_kmh))
+    assert paid[:20] == [0.0] * 20 and all(p > 0 for p in paid[20:45]) and paid[55:] == [0.0] * 5
+    assert max(paid[30:45]) > 2 * max(paid[20:30])  # closer to the angle pays more per metre
+    assert everywhere[-1]["speedslide_reward_total"] == pytest.approx(sum(paid))
+    perfect_25 = perfect_slip_deg(speeds[25] / 3.6 * math.cos(math.radians(1.0)))
+    assert everywhere[25]["perfect_slip_deg"] == pytest.approx(perfect_25)
+    assert everywhere[10]["perfect_slip_deg"] is None and everywhere[57]["perfect_slip_deg"] is None
+    ratios = [abs(slip(k)) / info["perfect_slip_deg"] for k, info in enumerate(everywhere) if info["perfect_slip_deg"]]
+    assert everywhere[-1]["speedslide_ratio"] == pytest.approx(np.mean(ratios))
+    assert [info["speedslide_reward"] for info in zoned] == pytest.approx(expected(zoned, 0.4, min_kmh, zone))
+    assert all(info["speedslide_reward"] == 0.0 for info in off) and off[-1]["speedslide_ratio"] is None
+
+    with pytest.raises(ValueError, match="speedslide_tolerance"):
+        EnvConfig(centerline=centerline_path, speedslide_tolerance=0.0)
+
+
+def test_drift_reward(centerline_path, tmp_path):
+    accelerate = action_index("straight", "accelerate")
+
+    def slip(k):  # degrees: drift, then a spin, full drift, drift in the air, too little slip, drift to the right
+        return 10.0 if k < 60 else 50.0 if k < 65 else 20.0 if k < 70 else 10.0 if k < 75 else 3.0 if k < 80 else -12.0
+
+    def episode(game, **overrides):
+        env = make(game, centerline_path, **overrides)
+        env.reset()
+        infos = []
+        for k in range(100):
+            game.slip_deg, game.airborne = slip(k), 70 <= k < 75
+            _, _, terminated, _, info = env.step(accelerate)
+            assert not terminated
+            infos.append(info)
+        game.slip_deg, game.airborne = 0.0, False
+        env.close()
+        return infos
+
+    def expected(infos, zone=None):
+        paid = []
+        for k, info in enumerate(infos):
+            ok = info["speed_kmh"] >= 100 and not info["airborne"] and abs(slip(k)) <= 45
+            if zone is not None:
+                ok = ok and zone[0] <= info["progress_m"] < zone[1]
+            paid.append(2.0 * min(1.0, max(0.0, (abs(slip(k)) - 5) / 10)) * 0.05 if ok else 0.0)
+        return paid
+
+    with FakeGame() as game:
+        everywhere = episode(game, drift_reward_per_s=2.0)
+        zone = (everywhere[66]["progress_m"], everywhere[85]["progress_m"])
+        zoned = episode(game, drift_reward_per_s=2.0, drift_zones_m=(zone,))
+        off = episode(game)
+
+    speeds = [info["speed_kmh"] for info in everywhere]
+    assert min(speeds[:60]) < 100 <= max(speeds[:60])  # the first drift starts below 100 km/h
+    paid = [info["drift_reward"] for info in everywhere]
+    assert paid == pytest.approx(expected(everywhere))
+    assert [p for k, p in enumerate(paid[:60]) if speeds[k] < 100] == pytest.approx([0.0] * sum(v < 100 for v in speeds[:60]))
+    assert paid[67] == pytest.approx(0.1) and paid[90] == pytest.approx(0.07)  # full share; 12 degrees right
+    assert everywhere[-1]["drift_reward_total"] == pytest.approx(sum(paid))
+    assert [info["drift_reward"] for info in zoned] == pytest.approx(expected(zoned, zone))
+    assert all(info["drift_reward"] == 0.0 for info in off)
+
+    path = tmp_path / "drift.yaml"
+    path.write_text(f"centerline: {centerline_path}\ndrift_reward_per_s: 2.0\ndrift_zones_m:\n  - [780, 830]\n")
+    assert EnvConfig.from_yaml(path).drift_zones_m == ((780, 830),)
+    with pytest.raises(ValueError, match="drift_min_slip_deg"):
+        EnvConfig(centerline=centerline_path, drift_min_slip_deg=15.0, drift_full_slip_deg=15.0)
+
+
+def test_falling_off_ends_the_episode(centerline_path, tmp_path):
+    from tmnf_rl.env.centerline import Centerline
+
+    accelerate = action_index("straight", "accelerate")
+    with FakeGame() as game:
+        env = make(game, centerline_path, fall_drop_m=5.0, fall_penalty=10.0)
+        env.reset()
+        for _ in range(10):
+            env.step(accelerate)
+        game.height = -4.9  # the line is at height 0
+        _, reward, terminated, _, _ = env.step(accelerate)
+        assert not terminated
+        game.height = -5.1
+        _, fell_reward, terminated, _, info = env.step(accelerate)
+        assert terminated and info["reason"] == "fell"
+        assert fell_reward == pytest.approx(reward - 10.0, abs=0.05)  # one more step of progress, minus the penalty
+        env.close()
+
+        game.height = -8.0  # off by default
+        env = make(game, centerline_path)
+        env.reset()
+        _, _, terminated, _, _ = env.step(accelerate)
+        assert not terminated
+        env.close()
+        game.height = 0.0
+
+    # A line that drops 20 m between 10 and 20 m: a car below the line where it starts, but above where it
+    # drops within the window, has not fallen.
+    line = fake_centerline()
+    points = line.points.copy()
+    points[:, 1] = -20.0 * np.clip((line.s - 10.0) / 10.0, 0.0, 1.0)
+    Centerline(points, line.meta).save(tmp_path / "drop.npy")
+    with FakeGame() as game:
+        for window, falls in ((30.0, False), (0.0, True)):
+            env = make(game, str(tmp_path / "drop.npy"), fall_drop_m=5.0, fall_window_m=window)
+            env.reset()
+            for _ in range(10):
+                env.step(accelerate)
+            game.height = -14.0
+            _, _, terminated, _, info = env.step(accelerate)
+            game.height = 0.0
+            assert terminated == falls and info["reason"] == ("fell" if falls else None)
+            env.close()
+    with pytest.raises(ValueError, match="fall_drop_m"):
+        EnvConfig(centerline=centerline_path, fall_drop_m=0.0)
+
+
+def test_wall_contact_penalty(centerline_path, tmp_path):
+    accelerate, coast = action_index("straight", "accelerate"), action_index("straight", "coast")
+    contact = {10, 11, 12, 30, 31, 50}  # three contacts: 3 steps, 2 steps, 1 step
+
+    def episode(game, **overrides):
+        env = make(game, centerline_path, **overrides)
+        env.reset()
+        rewards, infos = [], []
+        for k in range(60):
+            game.wall_contact = k in contact
+            _, reward, terminated, _, info = env.step(accelerate)
+            assert not terminated
+            rewards.append(reward)
+            infos.append(info)
+        game.wall_contact = False
+        env.close()
+        return np.array(rewards), infos
+
+    with FakeGame() as game:
+        off, infos = episode(game)
+        zone = (infos[25]["progress_m"], infos[40]["progress_m"])  # around the second contact only
+        everywhere, _ = episode(game, wall_contact_penalty=0.5)
+        zoned, zoned_infos = episode(game, wall_contact_penalty=0.5, wall_contact_zones_m=(zone,))
+
+    assert [info["wall_contact"] for info in infos] == [k in contact for k in range(60)]
+    # where each contact began, logged with or without a penalty
+    assert infos[-1]["wall_hits_m"] == tuple(round(infos[k]["progress_m"], 1) for k in (10, 30, 50))
+    assert all(info["wall_penalty"] == 0.0 for info in infos) and infos[-1]["wall_penalty_total"] == 0.0
+    assert off - everywhere == pytest.approx([0.5 if k in contact else 0.0 for k in range(60)])
+    assert off - zoned == pytest.approx([0.5 if k in (30, 31) else 0.0 for k in range(60)])
+    assert zoned_infos[-1]["wall_penalty_total"] == pytest.approx(1.0)
+    assert zoned_infos[-1]["wall_hits_m"] == infos[-1]["wall_hits_m"]
+
+    # Not refunded with the stall penalties: a car that stalls against a wall pays for every step of it.
+    totals, steps = {}, {}
+    with FakeGame() as game:
+        for penalty in (0.0, 0.5):
+            env = make(game, centerline_path, no_progress_ms=1000, refund_stall_penalties=True,
+                       wall_contact_penalty=penalty)
+            taken = []
+
+            def policy(obs):
+                taken.append(len(taken))
+                game.wall_contact = len(taken) > 10  # touching from the 11th step on, while coasting to a stop
+                return accelerate if len(taken) <= 10 else coast
+
+            totals[penalty], info = run(env, policy)
+            game.wall_contact = False
+            assert info["reason"] == "no_progress" and info["wall_hits_m"]
+            steps[penalty] = len(taken)
+            env.close()
+    assert steps[0.0] == steps[0.5] > 30
+    assert totals[0.0] - totals[0.5] == pytest.approx(0.5 * (steps[0.5] - 10))
+
+    path = tmp_path / "walls.yaml"
+    path.write_text(f"centerline: {centerline_path}\nwall_contact_penalty: 0.5\nwall_contact_zones_m:\n  - [405, 605]\n")
+    assert EnvConfig.from_yaml(path).wall_contact_zones_m == ((405, 605),)
+    with pytest.raises(ValueError, match="wall_contact_penalty"):
+        EnvConfig(centerline=centerline_path, wall_contact_penalty=-1.0)
+    with pytest.raises(ValueError, match="wall_contact_zones_m"):
+        EnvConfig(centerline=centerline_path, wall_contact_zones_m=((605.0, 405.0),))
+
+
+def test_wall_contact_ends_the_episode(centerline_path):
+    accelerate, left = action_index("straight", "accelerate"), action_index("left", "accelerate")
+    contact = {10, 11, 30}  # one contact before the zone, one inside it
+
+    def episode(game, **overrides):
+        env = make(game, centerline_path, center_distance_penalty=0.05, max_center_distance_m=10.0, **overrides)
+        env.reset()
+        rewards, infos = [], []
+        for k in range(60):
+            game.wall_contact = k in contact
+            # steering left first takes the car off the line: center-distance penalties to refund
+            _, reward, terminated, truncated, info = env.step(left if k < 10 else accelerate)
+            rewards.append(reward)
+            infos.append(info)
+            if terminated or truncated:
+                break
+        game.wall_contact = False
+        env.close()
+        return rewards, infos
+
+    with FakeGame() as game:
+        free, infos = episode(game)
+        zone = (infos[20]["progress_m"], infos[40]["progress_m"])
+        ended, ended_infos = episode(game, wall_contact_penalty=5.0, wall_contact_zones_m=(zone,),
+                                     wall_contact_ends=True)
+        refunded, refunded_infos = episode(game, wall_contact_penalty=5.0, wall_contact_zones_m=(zone,),
+                                           wall_contact_ends=True, wall_contact_refund_penalties=True)
+        anywhere, anywhere_infos = episode(game, wall_contact_ends=True)  # no zones: any contact, no penalty
+
+    assert len(free) == 60 and free[30] > 0
+    # the contact before the zone is only logged; the one in it ends the episode, terminated, with the penalty
+    assert len(ended) == 31 and ended_infos[-1]["reason"] == "wall"
+    assert ended_infos[-1]["wall_hits_m"] == tuple(round(infos[k]["progress_m"], 1) for k in (10, 30))
+    assert ended[:30] == pytest.approx(free[:30]) and ended[30] == pytest.approx(free[30] - 5.0)
+    # refunded: every per-step penalty so far (time and center distance) comes back on the wall ending
+    paid = sum(0.01 + 0.05 * min(1.0, info["center_distance_m"] / 10.0) for info in infos[:31])
+    assert paid > 0.31 + 0.05  # some center-distance penalty in it
+    assert refunded[:30] == pytest.approx(free[:30]) and refunded[30] == pytest.approx(free[30] - 5.0 + paid)
+    assert len(anywhere) == 11 and anywhere_infos[-1]["reason"] == "wall" and anywhere[-1] == pytest.approx(free[10])
+
+    with pytest.raises(ValueError, match="wall_contact_ends"):
+        EnvConfig(centerline=centerline_path, wall_contact_refund_penalties=True)
+
+
+def test_a_game_that_ignores_the_inputs_is_woken_then_given_up(centerline_path, monkeypatch):
+    from tmnf_rl.env import tmnf_env
+    from tmnf_rl.env.client import TMIError
+
+    accelerate, coast = action_index("straight", "accelerate"), action_index("straight", "coast")
+    monkeypatch.setattr(tmnf_env, "WAKE_WAIT_S", 0.0)
+    with FakeGame() as game:
+        env = make(game, centerline_path, no_progress_ms=10_000)
+        woken = []
+
+        def wake(port):  # what clicking the window does: the game takes inputs again
+            woken.append((port, env.client.connected))
+            game.ignore_inputs = False
+            return True
+
+        monkeypatch.setattr(tmnf_env, "wake_inputs", wake)
+        env.reset()
+        game.ignore_inputs = True
+        for _ in range(tmnf_env.INPUT_WAKE_STEPS):
+            env.step(coast)  # not accelerating: nothing to notice
+        for _ in range(tmnf_env.INPUT_WAKE_STEPS - 1):
+            env.step(accelerate)
+        assert not woken
+        with pytest.raises(TMIError, match="ignored the inputs"):  # the collectors start a new episode on it
+            env.step(accelerate)
+        assert woken == [(game.port, False)]  # clicked while the game ran on its own
+        env.reset()  # reconnects
+        for _ in range(20):
+            _, _, terminated, _, info = env.step(accelerate)
+        assert not terminated and info["speed_kmh"] > 0
+        env.close()
+
+        # A click that does not help: the next time, before any input got through, it gives up.
+        monkeypatch.setattr(tmnf_env, "wake_inputs", lambda port: woken.append(port) or True)
+        env = make(game, centerline_path, no_progress_ms=10_000)
+        env.reset()
+        game.ignore_inputs = True
+        with pytest.raises(TMIError):
+            for _ in range(tmnf_env.INPUT_WAKE_STEPS):
+                env.step(accelerate)
+        env.reset()
+        with pytest.raises(tmnf_env.InputsIgnoredError, match=f"port {game.port}"):
+            for _ in range(tmnf_env.INPUT_WAKE_STEPS):
+                env.step(accelerate)
+        assert woken[1:] == [game.port]
+        game.ignore_inputs = False
+        env.close()
+
+
+def test_a_map_loaded_by_command_gets_its_window_woken(centerline_path, monkeypatch):
+    from tmnf_rl.env import tmnf_env
+
+    woken = []
+    monkeypatch.setattr(tmnf_env, "WAKE_WAIT_S", 0.0)
+    monkeypatch.setattr(tmnf_env, "wake_inputs", lambda port: woken.append(port) or True)
+    with FakeGame() as game:
+        env = make(game, centerline_path, map="My Challenges/Fake.Challenge.Gbx")
+        env.reset()  # in a race on the expected map: nothing loaded
+        env.close()
+        assert woken == [] and not any(c.startswith("map ") for c in game.commands)
+        game.map_uid = "another-uid"  # on another map: the env loads its own by command, then wakes the window
+        env = make(game, centerline_path, map="My Challenges/Fake.Challenge.Gbx")
+        _, info = env.reset()
+        assert woken == [game.port] and sum(c.startswith("map ") for c in game.commands) == 1
+        for _ in range(20):
+            _, _, terminated, _, info = env.step(action_index("straight", "accelerate"))
+        assert not terminated and info["speed_kmh"] > 0
+        env.close()
+
+
 def test_wall_rays_in_the_observation(centerline_path, tmp_path):
     from tmnf_rl.env.walls import WallMap
 
@@ -367,6 +826,48 @@ def test_center_distance_penalty(centerline_path):
     extra = np.array(rewards[0.0]) - np.array(rewards[0.05])
     assert np.allclose(extra, 0.05 * np.minimum(1.0, distances / 10.0))
     assert extra[-1] == pytest.approx(0.05)  # capped beyond max_center_distance_m
+
+
+def test_center_distance_penalty_full_distance_and_horizontal(centerline_path):
+    """center_distance_full_m: the full penalty nearer the line than the off-track limit;
+    center_distance_horizontal: the horizontal offset counts, not the height above or below the line."""
+    turn = [action_index("straight", "accelerate")] * 10 + [action_index("left", "accelerate")] * 50
+
+    def episode(game, actions, height=0.0, **overrides):
+        env = make(game, centerline_path, max_center_distance_m=10.0, **overrides)
+        env.reset()
+        game.height = height
+        rewards, infos = [], []
+        try:
+            for a in actions:
+                _, reward, terminated, _, info = env.step(a)
+                rewards.append(reward)
+                infos.append(info)
+                if terminated:
+                    break
+        finally:
+            game.height = 0.0
+            env.close()
+        return np.array(rewards), infos
+
+    with FakeGame() as game:
+        plain, infos = episode(game, turn)
+        tight, _ = episode(game, turn, center_distance_penalty=0.05, center_distance_full_m=4.0)
+        straight = [action_index("straight", "accelerate")] * 30
+        raised, raised_infos = episode(game, straight, height=3.0)
+        raised_3d, _ = episode(game, straight, height=3.0, center_distance_penalty=0.05, center_distance_full_m=4.0)
+        raised_flat, _ = episode(game, straight, height=3.0, center_distance_penalty=0.05, center_distance_full_m=4.0,
+                                 center_distance_horizontal=True)
+    distances = np.array([info["center_distance_m"] for info in infos])
+    assert np.allclose(plain - tight, 0.05 * np.minimum(1.0, distances / 4.0))
+    assert ((distances > 4.0) & (distances < 10.0)).any()  # full penalty while still on track
+
+    lateral = np.array([abs(info["lateral_m"]) for info in raised_infos])
+    assert lateral.max() < 0.5 and all(info["center_distance_m"] > 2.9 for info in raised_infos)
+    assert np.allclose(raised - raised_3d, 0.05 * np.minimum(1.0, [i["center_distance_m"] / 4.0 for i in raised_infos]))
+    assert np.allclose(raised - raised_flat, 0.05 * lateral / 4.0)
+    with pytest.raises(ValueError, match="center_distance_full_m"):
+        EnvConfig(centerline=centerline_path, center_distance_full_m=0.0)
 
 
 def test_stall_penalties_are_refunded(centerline_path):
@@ -583,3 +1084,47 @@ def test_close_disconnects_while_paused():
     thread.join(5)
     server.close()
     assert received == [Msg.C_DISCONNECT]
+
+
+def test_reverse_penalty(centerline_path):
+    accelerate, brake = action_index("straight", "accelerate"), action_index("straight", "brake")
+
+    def episode(game, actions, **overrides):
+        env = make(game, centerline_path, **overrides)
+        env.reset()
+        rewards, infos = [], []
+        for a in actions:
+            _, reward, terminated, _, info = env.step(a)
+            assert not terminated
+            rewards.append(reward)
+            infos.append(info)
+        env.close()
+        return np.array(rewards), infos
+
+    backward = [brake] * 30  # reverses out of the start (1.5 s: before no_progress_ms ends it)
+    there_and_back = [accelerate] * 40 + [brake] * 30  # brakes to a stop ~20 m in, then reverses there
+    with FakeGame() as game:
+        off, infos = episode(game, backward)
+        on, on_infos = episode(game, backward, reverse_penalty_per_m=1.0)
+        later_off, _ = episode(game, there_and_back)
+        later_on, later_infos = episode(game, there_and_back, reverse_penalty_per_m=1.0)
+        zoned, zoned_infos = episode(game, there_and_back, reverse_penalty_per_m=1.0, reverse_penalty_until_m=5.0)
+
+    # Reversing out of the start: 1 per metre moved backward along the line, from the velocity.
+    penalties = [info["reverse_penalty"] for info in on_infos]
+    assert off - on == pytest.approx(penalties)
+    assert all(info["reverse_penalty"] == 0.0 for info in infos)
+    assert all(p > 0.0 for p in penalties)  # backward from the first step: braking at a standstill reverses
+    assert penalties[-1] == pytest.approx(on_infos[-1]["speed_kmh"] / 3.6 * 0.05, rel=0.05)
+    assert on_infos[-1]["reverse_penalty_total"] == pytest.approx(sum(penalties))
+    # Driving forward costs nothing; reversing later on does, unless it is past reverse_penalty_until_m.
+    later = [info["reverse_penalty"] for info in later_infos]
+    assert later[:40] == [0.0] * 40 and sum(later) > 0.0
+    assert later_off - later_on == pytest.approx(later)
+    assert later_infos[45]["progress_m"] > 5.0
+    assert all(info["reverse_penalty"] == 0.0 for info in zoned_infos)
+
+    with pytest.raises(ValueError, match="reverse_penalty_per_m"):
+        EnvConfig(centerline=centerline_path, reverse_penalty_per_m=-1.0)
+    with pytest.raises(ValueError, match="reverse_penalty_until_m"):
+        EnvConfig(centerline=centerline_path, reverse_penalty_until_m=0.0)

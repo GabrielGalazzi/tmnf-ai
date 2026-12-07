@@ -14,7 +14,7 @@
 // controller acts on exact simulation ticks regardless of the game speed.
 // Keep this file in sync with tmnf_rl/env/protocol.py and tmnf_rl/env/state.py.
 
-const int PROTOCOL_VERSION = 1;
+const int PROTOCOL_VERSION = 2;  // 2: CSaveSlot, CRewindSlot
 const string HOST = "127.0.0.1";
 
 enum TmrlMsg {
@@ -36,7 +36,9 @@ enum TmrlMsg {
     CGetMap = 21,
     CToggleUI = 22,
     CDisconnect = 23,
-    CPing = 24
+    CPing = 24,
+    CSaveSlot = 25,
+    CRewindSlot = 26
 }
 
 // Number of int32 and float32 values in a state block (see WriteState).
@@ -52,6 +54,11 @@ uint timeoutMs = 10000;   // drop Python if it stays silent this long
 int stepPeriod = 50;      // ms of race time between SStep messages
 int cpTarget = -1;        // checkpoint target from the last checkpoint callback
 int finishTime = -1;      // race time of the finish, -1 while not finished
+
+// Savestates kept inside the game (CSaveSlot / CRewindSlot), never serialized: they let
+// tools/check_savestate tell whether the byte round trip of CSaveState / CRewind loses state.
+const int SLOT_COUNT = 16;
+array<SimulationState@> slots(SLOT_COUNT);
 
 // ---------------------------------------------------------------------------
 // Connection management
@@ -94,6 +101,11 @@ void DropClient()
         sim.SetInputState(InputType::Up, 0);
         sim.SetInputState(InputType::Down, 0);
         sim.SetInputState(InputType::Steer, 0);
+        // Restart the race: a car left mid-race (e.g. in the final jump) coasts over the line on its
+        // own, the game then finishes for real, and a lap that beats the session's best opens the
+        // "new personal record" dialog, which ignores posted input and leaves the next client
+        // waiting for a race (seen 2026-12-06). A restarted car waits at the start.
+        sim.GiveUp();
     }
     sim.SetSpeed(1.0f);
     log("TMRL Bridge: client disconnected");
@@ -239,6 +251,33 @@ bool Handle(int msg)
             if (sim.InRace && length > 0) {
                 SimulationState state(data);
                 sim.RewindToState(state);
+                finishTime = -1;
+                ok = 1;
+            }
+            client.Write(int(TmrlMsg::SResponse));
+            client.Write(ok);
+            return true;
+        }
+
+        case TmrlMsg::CSaveSlot: {
+            if (!Need(4)) return false;
+            int slot = client.ReadInt32();
+            int ok = 0;
+            if (sim.InRace && slot >= 0 && slot < SLOT_COUNT) {
+                @slots[slot] = sim.SaveState();
+                ok = 1;
+            }
+            client.Write(int(TmrlMsg::SResponse));
+            client.Write(ok);
+            return true;
+        }
+
+        case TmrlMsg::CRewindSlot: {
+            if (!Need(4)) return false;
+            int slot = client.ReadInt32();
+            int ok = 0;
+            if (sim.InRace && slot >= 0 && slot < SLOT_COUNT && @slots[slot] !is null) {
+                sim.RewindToState(slots[slot]);
                 finishTime = -1;
                 ok = 1;
             }
@@ -414,15 +453,22 @@ void Render()
         return;
     }
 
-    if (@client is null) {
-        auto@ incoming = server.Accept(0);
-        if (@incoming is null) {
-            return;
+    // A new connection replaces the current client. Outside a race the plugin never learns that a
+    // client went away (Net::Socket reports no disconnect, and only a race tick waits for it), so a
+    // client lost there would otherwise keep every later connection waiting.
+    auto@ incoming = server.Accept(0);
+    if (@incoming !is null) {
+        if (@client !is null) {
+            log("TMRL Bridge: a new connection replaces the current client", Severity::Warning);
+            DropClient();
         }
         @client = incoming;
         client.NoDelay = true;
         helloPending = true;
         log("TMRL Bridge: client connected from " + client.RemoteIP);
+    }
+    if (@client is null) {
+        return;
     }
 
     if (helloPending) {

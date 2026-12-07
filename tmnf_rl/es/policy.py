@@ -8,6 +8,13 @@ deterministic too, so is its score.
 
 Policies are saved as .npz: `params`, plus `spec` and `meta` as JSON strings,
 so that other trainers (PPO in Phase 2) can load or export the same network.
+A PPO policy trained with observation normalization also carries its
+statistics (tmnf_rl.nets.ObsNorm; entries norm_mean, norm_std, norm_clip)
+and applies them before the first layer.
+
+The network reads the first spec.obs_size entries of an observation: with
+the road observation those are the actor's inputs, and the critic's
+privileged inputs after them are ignored.
 """
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ from pathlib import Path
 import numpy as np
 
 from tmnf_rl.env.actions import N_ACTIONS
+from tmnf_rl.nets.normalization import ObsNorm
 
 ACTIVATIONS: dict[str, Callable[[np.ndarray], np.ndarray]] = {
     "tanh": np.tanh,
@@ -67,13 +75,16 @@ class MLPSpec:
 
 
 class MLPPolicy:
-    def __init__(self, spec: MLPSpec, params: np.ndarray, meta: dict | None = None):
+    def __init__(self, spec: MLPSpec, params: np.ndarray, meta: dict | None = None, norm: ObsNorm | None = None):
         params = np.asarray(params, dtype=np.float64)
         if params.shape != (spec.n_params,):
             raise ValueError(f"{spec} has {spec.n_params} parameters, got an array of shape {params.shape}")
+        if norm is not None and norm.size != spec.obs_size:
+            raise ValueError(f"the normalization covers {norm.size} inputs, the network has {spec.obs_size}")
         self.spec = spec
         self.params = params
         self.meta = dict(meta or {})
+        self.norm = norm
         self.layers: list[tuple[np.ndarray, np.ndarray]] = []  # (weights, bias), views into params
         i = 0
         for fan_in, fan_out in spec.shapes:
@@ -84,7 +95,9 @@ class MLPPolicy:
         self._activation = ACTIVATIONS[spec.activation]
 
     def logits(self, obs: np.ndarray) -> np.ndarray:
-        x = np.asarray(obs, dtype=np.float64)
+        x = np.asarray(obs, dtype=np.float64)[..., : self.spec.obs_size]
+        if self.norm is not None:
+            x = self.norm(x)
         for w, b in self.layers[:-1]:
             x = self._activation(x @ w + b)
         w, b = self.layers[-1]
@@ -104,10 +117,11 @@ class MLPPolicy:
             params=self.params,
             spec=json.dumps(dataclasses.asdict(self.spec)),
             meta=json.dumps(self.meta),
+            **(self.norm.arrays() if self.norm is not None else {}),
         )
 
     @classmethod
     def load(cls, path: str | Path) -> MLPPolicy:
         with np.load(path) as data:
             spec = MLPSpec(**json.loads(str(data["spec"])))
-            return cls(spec, data["params"], json.loads(str(data["meta"])))
+            return cls(spec, data["params"], json.loads(str(data["meta"])), ObsNorm.from_arrays(data))

@@ -1,0 +1,52 @@
+# Curriculum, map 2 (train_control.md): "TAS Training - SpeedSlide". Down the start slope, five turbo
+# blocks, a speedslide through a 4x4 GT curve, a road without barriers, then a ramp whose jump only
+# reaches the finish road (y=12, ~96 m up and ~320 m on) at speedslide speed. The slide reward is on
+# in the curve. The observation settings equal configs/level3.yaml and configs/a01_road.yaml.
+#   python -m tmnf_rl.tools.centerline_from_replay "<Replays>/Downloaded/TAS Training - SpeedSlide.Replay.Gbx" --out maps/SpeedSlide.npy
+#   python -m tmnf_rl.tools.build_walls "<Replays>/Downloaded/TAS Training - SpeedSlide.Replay.Gbx" --centerline maps/SpeedSlide.npy --plot maps/SpeedSlide-walls.png
+# The replay is a 13.79 s run (author 13.92 s): 1346.0 m, 472 -> 506 km/h through the curve at 2.3-4
+# degrees of slip, 514 km/h off the ramp; the line flies the last ~350 m (943-1290 m, up to 98 m).
+
+centerline: maps/SpeedSlide.npy
+map: "My Challenges/TAS Training - SpeedSlide.Challenge.Gbx"
+
+step_ms: 50
+game_speed: 10.0  # 20 was not deterministic with 8 instances (2026-12-06); 12 was the fastest that stayed exact
+max_episode_ms: 30000   # bronze is 21 s
+
+no_progress_ms: 2000
+max_center_distance_m: 25.0   # also scales the observation's center offset: the same on every map
+# The line flies from the ramp to the finish; a car in the air is judged once it lands.
+off_track_while_airborne: false
+
+include_progress: false
+walls: maps/SpeedSlide-walls.npz
+ray_max_m: 50.0
+include_car_dynamics: true
+analog_steer_step: 0.1
+
+observation: road
+road_points: 32
+road_spacing_m: 7.0
+curvature_window_m: 5.0
+action_history: 4
+max_maps: 8
+
+center_distance_penalty: 0.05
+refund_stall_penalties: true
+first_steer_noise: 0.00009
+
+# Falling: off the sides of the road before the ramp (no barriers, ~16 m above the ground), or short of
+# the finish road after the jump. As on Level 3.
+fall_drop_m: 5.0
+fall_window_m: 30.0
+fall_penalty: 10.0
+
+# Slide zone: the GT curve, where the replay slides (heading +z -> +x). As on A01: every km/h above
+# the episode's top speed earns 0.1 times |slip| / 3 degrees (at most 1).
+slide_zones_m:
+  - [320, 620]
+slide_reward_per_kmh: 0.1
+slide_full_slip_deg: 3.0
+
+autologin: "1"

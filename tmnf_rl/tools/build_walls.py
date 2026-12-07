@@ -43,6 +43,23 @@ def main() -> None:
     walls = WallMap.from_blocks(blocks.blocks, line, border_floor_m=args.border_floor_m, meta=meta)
     print(f"{walls.meta['route_cells']} route cells, raster {walls.floor.shape} at {walls.resolution} m")
 
+    unknown = walls.meta.get("unmodeled_blocks") or {}
+    if unknown:
+        print("WARNING: the line crosses blocks the wall model does not know (walls.py models StadiumCircuit*, "
+              "StadiumRoadMain*, StadiumPlatform*, StadiumCheckpointRing* floors and StadiumCircuitBorder* walls):")
+        for name, n in unknown.items():
+            print(f"  {name}: {n} cell(s) on the line")
+    _report(walls, line)
+
+    out = args.out or args.centerline.with_name(f"{args.centerline.stem.removesuffix('-ground')}-walls.npz")
+    walls.save(out)
+    print(f"saved {out}")
+    if args.plot:
+        _plot(walls, line, args.plot)
+        print(f"drawn to {args.plot}")
+
+
+def _report(walls: WallMap, line: Centerline) -> None:
     off = walls.meta["line_points_off_floor"]
     if off:
         lo, hi = walls.meta["line_off_floor_m"]
@@ -57,13 +74,6 @@ def main() -> None:
         k = np.flatnonzero((line.s >= s0) & (line.s < s1))
         k = k[np.argmin(clearance[k])]
         print(f"  {s0:5.0f}-{min(s1, line.length):5.0f} m: {clearance[k]:5.1f} m at {line.s[k]:6.1f} m")
-
-    out = args.out or args.centerline.with_name(f"{args.centerline.stem.removesuffix('-ground')}-walls.npz")
-    walls.save(out)
-    print(f"saved {out}")
-    if args.plot:
-        _plot(walls, line, args.plot)
-        print(f"drawn to {args.plot}")
 
 
 def _plot(walls: WallMap, line: Centerline, path: Path) -> None:

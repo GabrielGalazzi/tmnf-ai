@@ -1,0 +1,74 @@
+# A3C on A01 from scratch, against PPO's ppo_a01_fresh_speedslide.yaml: the same env, rewards (perfect-angle
+# speedslide reward, air-time finish bonus, wall ending on the descent), reward scaling, road-and-car network
+# (256 x 3 blocks, ~2.0 M parameters per network), observation normalization, init_steer_beta, seed and budget.
+# What differs is the algorithm (tmnf_rl/asyncrl/a3c.py): every instance plays 32 steps and sends them, the
+# learner makes one advantage actor-critic step on them at once, and that instance plays the new weights next;
+# no instance waits for another, no epochs, no clipping.
+#   python -m tmnf_rl.tools.train_a3c --config configs/a3c_a01_fresh_speedslide.yaml --run-dir runs/a01_fresh/a3c
+#   python -m tmnf_rl.tools.compare_runs --group runs/a01_fresh
+# A01 is not loaded by command: put every instance in a race on A01 (campaign menu) first.
+env: configs/a01_road.yaml
+env_overrides:
+  # As in ppo_a01_fresh_speedslide.yaml (see the comments there).
+  speedslide_reward_per_m: 0.4
+  speedslide_min_kmh: 400.0
+  speedslide_tolerance: 1.0
+  slide_reward_per_kmh: 0.0
+  landing_bonus: 0.0
+  finish_air_bonus_per_s: 12.5
+  wall_contact_penalty: 5.0
+  wall_contact_zones_m:
+    - [405, 605]
+  wall_contact_ends: true
+  wall_contact_refund_penalties: true
+  strict_map: true
+group: a01_fresh
+
+reward_scaling: true
+
+total_steps: 10000000
+# t_max: the steps of one segment, i.e. of one gradient step (32 x 50 ms = 1.6 s of race time). With 8
+# instances at ~170 steps/s each that is ~40 updates per second.
+n_steps: 32
+
+learning_rate: 0.0001   # as PPO's
+optimizer: rmsprop      # the paper's (decay 0.99); "adam" for PPO's optimizer
+rmsprop_alpha: 0.99
+optimizer_eps: 0.00001
+gamma: 0.99
+# PPO's GAE lambda, so that the advantages are built the same way; 1.0 = the paper's n-step returns.
+gae_lambda: 0.95
+normalize_advantages: false
+vf_coef: 0.5
+max_grad_norm: 0.5
+ent_coef: 0.001
+ent_coef_final: 0.001
+ent_anneal_steps: 0
+seed: 0
+# If segments queue up (the learner slower than the games), one step takes up to 4 of them together.
+max_segments_per_update: 4
+
+network: simba
+width: 256
+blocks: 3
+expansion: 4
+road_channels: 64
+# The learner trains while the games run, and the games render on the RTX 4070: with 8 instances rendering,
+# an update of these networks took ~60 ms on the GPU and ~11 ms on 4 CPU threads (2026-11-04). Try cuda once
+# the games render on the Intel GPU (Windows graphics settings: TmForever.exe -> power saving).
+device: cpu
+torch_threads: 4
+init_steer_beta: 0.5
+
+obs_norm: true
+obs_norm_clip: 5.0
+obs_norm_share_road: true
+freeze_obs_norm: false
+
+# An iteration is 4096 training steps (PPO's 8 x 512), so these count as in the PPO config.
+iteration_steps: 4096
+eval_every: 25
+checkpoint_every: 100
+stop_after_finishes: 0
+
+ports: [8478, 8479, 8480, 8481, 8482, 8483, 8484, 8485]   # python -m tmnf_rl.tools.launch --n 8

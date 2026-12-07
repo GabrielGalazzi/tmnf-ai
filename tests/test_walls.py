@@ -89,3 +89,47 @@ def test_a01_blocks_and_walls():
     assert walls.meta["line_points_off_floor"] == 0  # the WR ghost never drives through a modeled wall
     ij = np.floor((xz(line.points) - walls.origin) / walls.resolution).astype(int)
     assert 0.5 <= walls.clearance()[ij[:, 0], ij[:, 1]].min() <= 1.5  # and touches them at apexes
+
+
+def test_floor_from_a_top_view(tmp_path):
+    """A synthetic screenshot: an 18 m strip along a path with several corners (they pin the scale)
+    on grass, drawn rotated and mirrored, a light 'stand' at the image's edge and a light block away
+    from the track."""
+    import matplotlib.image as mpimg
+
+    from tmnf_rl.env.topview import ORIENTATIONS, Registration, wall_map_from_image
+
+    line = line_through((100, 100), (100, 250), (160, 250), (160, 180), (240, 180), (240, 300))
+    truth = Registration(orientation=6, scale=1.3, angle=0.02, offset=(40.0, 420.0), score=0, inside=0)
+    h, w = 480, 520
+    vv, uu = np.mgrid[0:h, 0:w]
+    world = truth.to_world(np.stack([uu.ravel(), vv.ravel()], axis=1) + 0.5)
+    ij = np.floor((world - [60, 60]) / 0.5).astype(int)
+    band = np.zeros((560, 560), dtype=bool)  # 0.5 m raster of the strip, by distance to the line
+    gx, gz = np.mgrid[0:560, 0:560] * 0.5 + 60.25
+    pts = xz(line.points)
+    for k in range(0, len(pts), 4):
+        band |= np.hypot(gx - pts[k, 0], gz - pts[k, 1]) <= 9.0
+    ok = np.all((ij >= 0) & (ij < 560), axis=1)
+    strip = np.zeros(len(world), dtype=bool)
+    strip[ok] = band[ij[ok, 0], ij[ok, 1]]
+    rgb = np.empty((h * w, 3), dtype=np.uint8)
+    rgb[:] = (67, 91, 54)  # grass
+    rgb[strip] = (215, 215, 218)
+    rgb = rgb.reshape(h, w, 3)
+    rgb[:, -6:] = (230, 230, 230)  # a stand reaching the edge
+    rgb[20:60, 20:60] = (220, 220, 220)  # a light block off the track
+    path = tmp_path / "top.png"
+    mpimg.imsave(path, rgb)
+
+    walls = wall_map_from_image(path, line)
+    reg = walls.meta["registration"]
+    assert reg["pixels_per_m"] == pytest.approx(1.3, rel=0.01)
+    assert reg["angle_deg"] == pytest.approx(np.degrees(0.02), abs=0.3)
+    assert np.allclose(ORIENTATIONS[reg["orientation"]], ORIENTATIONS[6])
+    assert walls.meta["line_points_off_floor"] == 0
+    p = line.points[len(line.points) // 4]  # on the first arm, which runs along +z: offsets in x
+    assert walls.is_floor(np.array([[p[0] + 7.5, p[2]], [p[0] - 7.5, p[2]]])).all()
+    assert not walls.is_floor(np.array([[p[0] + 10.5, p[2]], [p[0] - 10.5, p[2]]])).any()
+    off = truth.to_world(np.array([[40.0, 40.0]]))  # the light block off the track is not floor
+    assert not walls.is_floor(off).any()

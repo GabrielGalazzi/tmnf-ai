@@ -1,0 +1,63 @@
+# Stage 2 A/B, steering levels: configs/ppo_a01_simba.yaml with 13 steering levels (39 actions)
+# instead of 21 (63), set through env_overrides below. Everything else is equal, so compare the two runs.
+# Every key is a field of tmnf_rl.ppo.config.Phase4Config.
+#   python -m tmnf_rl.tools.train_seeded --config configs/ppo_a01_simba_steer13.yaml --run-dir runs/stage2/simba_steer13
+# a01_road.yaml has no `map`: put every instance in a race on A01 (campaign menu) before starting.
+
+env: configs/a01_road.yaml
+# 13 evenly spaced levels from full left to full right (steps of 1/6 of full lock) x 3 throttles.
+env_overrides:
+  analog_steer_step: null
+  steer_levels: 13
+group: stage2         # runs/stage2/ppo_a01_simba_steer13-<date>-<time>
+
+total_steps: 5000000  # a short A/B: the Phase 4 runs gained little after ~5 M (24.50 -> 24.43 s)
+n_steps: 512          # per instance per iteration: 4096 steps per update with 8 instances
+
+learning_rate: 0.0001
+epochs: 10
+minibatches: 4
+gamma: 0.99
+gae_lambda: 0.95
+clip_coef: 0.1
+vf_coef: 0.5
+max_grad_norm: 0.5
+target_kl: null
+ent_coef: 0.001
+ent_coef_final: 0.001
+ent_anneal_steps: 0
+seed: 0
+
+# The road-and-car network (tmnf_rl.nets.simba), actor and critic separate: road encoder Conv1D(8 -> 64,
+# k3) -> Conv1D(64 -> 64, k3, s2) -> Linear 256; car encoder MLP -> 256; LayerNorm + Linear 256; 3
+# pre-LayerNorm residual blocks 256 -> 1024 -> 256; final LayerNorm. 2,048,447 actor and 2,034,817
+# critic parameters on A01 (the critic's car encoder also reads progress and the map one-hot).
+# Measured 2026-11-01: an update of 8 x 512 samples x 10 epochs takes 1.0 s on the RTX 4070, 12 s on 4
+# CPU threads (6 s on 16); the numpy actor in a worker takes 0.45 ms per observation.
+network: simba
+width: 256
+blocks: 3
+expansion: 4
+road_channels: 64
+device: cuda          # falls back to the CPU (with a warning) without a GPU
+torch_threads: 4
+
+# Running mean/std of the continuous inputs (wheel flags and one-hots pass unchanged), clipped to
+# +-5; the road tensor's 32 points share one statistic per road feature.
+obs_norm: true
+obs_norm_clip: 5.0
+obs_norm_share_road: true
+freeze_obs_norm: false
+
+eval_every: 25
+checkpoint_every: 100   # policy_iNNNN.npz is 8 MB with this network
+stop_after_finishes: 0
+collapse_window: 5
+
+ports: [8478, 8479, 8480, 8481, 8482, 8483, 8484, 8485]   # python -m tmnf_rl.tools.launch --n 8
+
+# From scratch: no seed, distillation, warm-up or KL anchor.
+seed_checkpoint: null
+distill_steps: 0
+critic_warmup_steps: 0
+kl_anchor_coef: 0.0

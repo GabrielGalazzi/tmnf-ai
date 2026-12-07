@@ -71,7 +71,7 @@ def make_optimizer(cfg: ESConfig, theta: np.ndarray, seed: np.random.SeedSequenc
 def start_run(cfg: ESConfig, env_cfg: EnvConfig, run_dir: Path) -> TrainState:
     """Creates the run directory and the initial search distribution."""
     env = TMNFEnv(env_cfg)  # loads the center line, does not connect
-    spec = MLPSpec(env.observation_space.shape[0], int(env.action_space.n), cfg.hidden, cfg.activation)
+    spec = MLPSpec(env.actor_size, int(env.action_space.n), cfg.hidden, cfg.activation)
     init_seed, search_seed = np.random.SeedSequence(cfg.seed).spawn(2)
     theta = spec.init_params(np.random.default_rng(init_seed))
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -131,9 +131,11 @@ def adapt_sigma(cfg: ESConfig, sigma: float, same_actions: float) -> float:
     return max(cfg.sigma, sigma / cfg.sigma_growth)
 
 
-def check_instances_agree(evaluator: Evaluator, params: np.ndarray, seed: int | None = None) -> bool:
-    """Scores are only comparable if every game instance plays a policy identically."""
-    results = evaluator.evaluate_on_all(params, seed)
+def check_instances_agree(evaluator: Evaluator, params: np.ndarray, seed: int | None = None, norm=None) -> bool:
+    """Scores are only comparable if every game instance plays a policy identically.
+
+    `norm`: the policy's input normalization (PPO collectors only)."""
+    results = evaluator.evaluate_on_all(params, seed) if norm is None else evaluator.evaluate_on_all(params, seed, norm)
     if all(r == results[0] for r in results[1:]):
         log.info("all %d game instances agree on the initial policy (%s)", len(results), results[0].summary())
         return True

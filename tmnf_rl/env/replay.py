@@ -29,6 +29,9 @@ import numpy as np
 from .geometry import normalize
 
 CLASS_REPLAY = 0x03093000
+# The same class under a later engine's numbering, written by some tools (a TMNF replay, exever
+# 2.11.26, whose header says type="replay": "TAS Training - SpeedSlide.Replay.Gbx")
+CLASS_ALIASES = {0x2407E000: CLASS_REPLAY}
 CHUNK_REPLAY_HEADER = 0x03093000
 CHUNK_REPLAY_MAP = 0x03093002
 CHUNKS_GHOST_SAMPLES = (0x0303F005, 0x0303F006)
@@ -153,6 +156,7 @@ def _split_gbx(data: bytes, expected_class: int = CLASS_REPLAY) -> tuple[dict[in
     if fmt[:1] != b"B":
         raise ReplayError("text Gbx files are not supported")
     class_id, user_size = struct.unpack_from("<II", data, 9)
+    class_id = CLASS_ALIASES.get(class_id, class_id)
     if class_id != expected_class:
         if expected_class == CLASS_REPLAY:
             raise ReplayError(f"not a replay (class 0x{class_id:08X}); expected a .Replay.Gbx")

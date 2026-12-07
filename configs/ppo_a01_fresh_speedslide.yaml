@@ -1,0 +1,92 @@
+# A01 alone, a fresh network, rewarded for speedsliding at the perfect angle: as ppo_a01_fresh_slide.yaml
+# (ppo_curriculum_a01_wall_end.yaml's rewards, trained from scratch), but instead of the km/h-gained slide
+# reward, a reward for holding the slip angle close to the perfect speedslide angle for the car's speed
+# (tmnf_rl/env/speedslide.py, after TM-AlgoCrack) at 400 km/h or more, inside the slide zones the user
+# drew (a01_road.yaml's slide_zones_xz, maps/A01-Race-slide-zones.png).
+#   python -m tmnf_rl.tools.train_seeded --config configs/ppo_a01_fresh_speedslide.yaml --run-dir runs/a01_fresh/speedslide
+# A01 is not loaded by command: put every instance in a race on A01 (campaign menu) first.
+#
+# runs/curriculum/3_a01_wall_end (map 2's network, slide reward 0.5), at 5.64 M steps: best lap
+# 24.57 s, zone slip ~0.23 deg (the WR ghost holds 2.4-3.2), slide reward ~4 per lap.
+env: configs/a01_road.yaml
+env_overrides:
+  # Every metre of progress inside a slide zone at 400 km/h or more, with a wheel on the ground, earns
+  # this times how close |slip| is to the perfect angle for the forward speed (3.08 deg at 400 km/h,
+  # 2.27 at 500): 1 at the angle, linearly down to 0 with no slip and at twice the angle
+  # (speedslide_tolerance 1.0). The progress reward is 0.1 per metre, so a perfect speedslide earns five
+  # times as much there. The WR ghost (598 m of zone progress at >= 400 km/h, median |slip| 1.04 x the
+  # perfect angle) would earn ~206, about the whole lap's progress reward (220); the curriculum's ~0.23
+  # deg of slip ~22. Per metre, not per second: a slower or longer way through a zone earns no more.
+  speedslide_reward_per_m: 0.4
+  speedslide_min_kmh: 400.0
+  speedslide_tolerance: 1.0
+  # The km/h-gained slide reward is off: it counts from the episode's top speed, so it pays more for
+  # arriving slower at the first zone.
+  slide_reward_per_kmh: 0.0
+  # As in ppo_curriculum_a01_slide.yaml: the finish pays 12.5 per second of the final jump's flight
+  # instead of the landing bonus.
+  landing_bonus: 0.0
+  finish_air_bonus_per_s: 12.5
+  # As in ppo_curriculum_a01_wall_end.yaml: -5 per step touching a wall on the descent (405-605 m),
+  # and that contact ends the episode ("wall") and refunds the episode's per-step penalties.
+  wall_contact_penalty: 5.0
+  wall_contact_zones_m:
+    - [405, 605]
+  wall_contact_ends: true
+  wall_contact_refund_penalties: true
+  # Stop with an error if an instance is on another map: with a single map the env only warns.
+  strict_map: true
+group: a01_fresh
+
+# Rewards divided by a running std of the discounted returns, as in the curriculum runs.
+reward_scaling: true
+
+total_steps: 10000000  # as the curriculum's A01 runs; extend with --resume <run> --total-steps N
+n_steps: 512           # per instance per iteration: 4096 steps per update with 8 instances
+
+learning_rate: 0.0001
+epochs: 10
+minibatches: 4
+gamma: 0.99
+gae_lambda: 0.95
+clip_coef: 0.1
+vf_coef: 0.5
+max_grad_norm: 0.5
+target_kl: null
+ent_coef: 0.001
+ent_coef_final: 0.001
+ent_anneal_steps: 0
+seed: 0
+
+# The road-and-car network, as in the curriculum (ppo_curriculum_level3.yaml), freshly initialized.
+network: simba
+width: 256
+blocks: 3
+expansion: 4
+road_channels: 64
+device: cuda
+torch_threads: 4
+# The starting policy steers by a U-shaped Beta(0.5, 0.5) over the 21 steering levels instead of uniformly
+# (the throttles stay equal): the closer to full lock, the likelier, on both sides. Each full lock 14.0% of
+# the time (uniform: 4.8%), straight 3.0%; together the two full locks take 28% of the steps. Smaller is
+# more extreme (0.3: 22.4% each full lock), 1 is uniform. Only the actor's output bias changes.
+init_steer_beta: 0.5
+
+obs_norm: true
+obs_norm_clip: 5.0
+obs_norm_share_road: true
+freeze_obs_norm: false
+
+eval_every: 25
+checkpoint_every: 100
+stop_after_finishes: 0
+collapse_window: 5
+
+ports: [8478, 8479, 8480, 8481, 8482, 8483, 8484, 8485]   # python -m tmnf_rl.tools.launch --n 8
+
+# From scratch: no transfer, seed, distillation, warm-up or KL anchor.
+init_from: null
+seed_checkpoint: null
+distill_steps: 0
+critic_warmup_steps: 0
+kl_anchor_coef: 0.0

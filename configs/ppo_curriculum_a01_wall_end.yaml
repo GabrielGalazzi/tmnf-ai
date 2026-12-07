@@ -1,0 +1,96 @@
+# Curriculum, map 3 of 3, A01 only: as ppo_curriculum_a01_walls.yaml (map 2's network, runs/curriculum/
+# 2_speedslide, on A01 with every instance, the slide and air-time rewards, -5 per step touching a wall on
+# the descent), but a wall contact on the descent also ends the episode, and that ending gives back the
+# episode's per-step penalties.
+#   python -m tmnf_rl.tools.train_seeded --config configs/ppo_curriculum_a01_wall_end.yaml --run-dir runs/curriculum/3_a01_wall_end
+# A01 is not loaded by command: put every instance in a race on A01 (campaign menu) first.
+#
+# runs/curriculum/3_a01_walls (the penalty alone), at 1.43 M steps: ~1.5 wall contacts and 10-15 of
+# penalty per episode from start to end, no fall; laps 26.7-27.0 s, best 26.53 s (3_a01_slide: 26.43 s).
+env: configs/a01_road.yaml
+env_overrides:
+  # As in ppo_curriculum_a01_slide.yaml: five times a01_road.yaml's slide reward, and the finish
+  # paying for the final jump's time in the air (12.5 per second) instead of the landing bonus.
+  slide_reward_per_kmh: 0.5
+  landing_bonus: 0.0
+  finish_air_bonus_per_s: 12.5
+  # Every 50 ms step on which the game reports the car touching a wall (HasAnyLateralContact)
+  # between 405 and 605 m costs 5 (the user's value, "at least 5": the section is short, so a small
+  # penalty would not change anything). That is 100 per second of contact, half the finish bonus (10)
+  # per step, 50 m of progress per step. The zone is the descent, the stretch the user marked on the
+  # wall map (406-604 m): the line drops from 83 m to 24 m high and passes 2.5-3 m from the left wall
+  # at 470-545 m. Not refunded on a no_progress ending. Contacts elsewhere are logged
+  # (wall_hits_mean), not penalized.
+  wall_contact_penalty: 5.0
+  wall_contact_zones_m:
+    - [405, 605]
+  # The contact also ends the episode there ("wall", counted in ends_wall), terminated: the critic
+  # bootstraps nothing past it, so the returns and PPO's advantages (GAE) carry the penalty and the
+  # lost rest of the lap (from 500 m: ~170 of progress, plus the finish, time and air-time bonuses)
+  # back to the steps that led into the wall. The user's design (2026-11-03), after the penalty alone left the hits unchanged.
+  wall_contact_ends: true
+  # And that ending gives back the episode's per-step penalties (time and center distance, ~0.01-0.06
+  # per step, a few points by the descent), so it costs the wall penalty and the lost lap only.
+  wall_contact_refund_penalties: true
+  # Stop with an error if an instance is on another map: with a single map the env only warns.
+  strict_map: true
+group: curriculum
+
+# Each map's rewards divided by a running std of its discounted returns (A01's start fresh: map 2
+# never saw A01).
+reward_scaling: true
+
+# Transfer: start from runs/curriculum/2_speedslide's network, normalization statistics, reward scales,
+# map slots and optimizer, as 3_a01_slide did. A01 takes the next free slot of the critic's map one-hot (2).
+init_from: runs/curriculum/2_speedslide
+reset_optimizer: false     # true: a fresh Adam state
+reset_obs_norm: false      # true: fresh normalization statistics (they then adapt to this map from zero)
+# First the critic alone on A01 (actor frozen), until 50000 steps or an explained variance of 0.8 on a
+# fresh batch; these steps count in total_steps.
+critic_warmup_steps: 50000
+critic_warmup_lr: 0.001
+critic_warmup_ev: 0.8
+freeze_encoders_steps: 0
+
+total_steps: 10000000  # as runs/curriculum/3_a01_slide; extend with --resume <run> --total-steps N
+n_steps: 512           # per instance per iteration: 4096 steps per update with 8 instances
+
+learning_rate: 0.0001
+epochs: 10
+minibatches: 4
+gamma: 0.99
+gae_lambda: 0.95
+clip_coef: 0.1
+vf_coef: 0.5
+max_grad_norm: 0.5
+target_kl: null
+ent_coef: 0.001
+ent_coef_final: 0.001
+ent_anneal_steps: 0
+seed: 0
+
+# The road-and-car network: as in ppo_curriculum_level3.yaml (a transfer needs the same settings).
+network: simba
+width: 256
+blocks: 3
+expansion: 4
+road_channels: 64
+device: cuda
+torch_threads: 4
+
+obs_norm: true
+obs_norm_clip: 5.0
+obs_norm_share_road: true
+freeze_obs_norm: false
+
+eval_every: 25
+checkpoint_every: 100
+stop_after_finishes: 0
+collapse_window: 5
+
+ports: [8478, 8479, 8480, 8481, 8482, 8483, 8484, 8485]
+
+# No ES seed (distillation) or KL anchor: the transfer above is the starting point.
+seed_checkpoint: null
+distill_steps: 0
+kl_anchor_coef: 0.0

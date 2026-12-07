@@ -68,7 +68,7 @@ def load_seed(path: str | Path, env_cfg: EnvConfig, seed_env_config: str | Path 
         raise SeedMismatchError(f"seed checkpoint {path} does not exist (train ES first, or pass another one)")
     policy = MLPPolicy.load(path)
     env = TMNFEnv(env_cfg)  # loads the center line and walls, does not connect
-    sizes = (env.observation_space.shape[0], int(env.action_space.n))
+    sizes = (env.actor_size, int(env.action_space.n))
     if (policy.spec.obs_size, policy.spec.n_actions) != sizes:
         raise SeedMismatchError(
             f"the seed's network is {describe(policy.spec)} but the PPO env gives {sizes[0]} observations and "

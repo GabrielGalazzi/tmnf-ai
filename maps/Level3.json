@@ -1,0 +1,19 @@
+{
+  "map_name": "Level 3",
+  "map_uid": "bhsf57IDnCYuydt8QxFfPAMzXGj",
+  "source": "replay Level 3.Replay.gbx",
+  "replay_player": "sigN|Miki.hm",
+  "recorded_finish_ms": 41060,
+  "checkpoint_times_ms": [
+    41060
+  ],
+  "medal_times_ms": {
+    "bronze": 63000,
+    "silver": 51000,
+    "gold": 45000,
+    "author": 41930
+  },
+  "spacing_m": 0.5000123316995732,
+  "length_m": 1905.9734647072084,
+  "n_points": 3813
+}

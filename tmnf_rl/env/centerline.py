@@ -9,6 +9,7 @@ the track that merely passes nearby.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,6 +46,10 @@ class Centerline:
     @property
     def length(self) -> float:
         return float(self.s[-1])
+
+    def sha(self) -> str:
+        """Short fingerprint of the points as saved (float32), to tie derived files to this line."""
+        return hashlib.sha256(np.ascontiguousarray(self.points, dtype=np.float32).tobytes()).hexdigest()[:16]
 
     # ------------------------------------------------------------------ building
 

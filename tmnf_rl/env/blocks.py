@@ -20,7 +20,9 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
-from .replay import CHUNK_REPLAY_MAP, CLASS_REPLAY, ReplayError, _split_gbx
+from .replay import (
+    CHUNK_REPLAY_MAP, CLASS_ALIASES, CLASS_REPLAY, ReplayError, _split_gbx,
+)
 
 CLASS_CHALLENGE = 0x03043000
 CHUNK_BLOCKS = 0x0304301F
@@ -51,7 +53,8 @@ class MapBlocks:
 def read_blocks(path: str | Path) -> MapBlocks:
     """Blocks of a .Challenge.Gbx, or of the map embedded in a .Replay.Gbx."""
     data = Path(path).read_bytes()
-    if len(data) >= 13 and _U32.unpack_from(data, 9)[0] == CLASS_REPLAY:
+    class_id = _U32.unpack_from(data, 9)[0] if len(data) >= 13 else None
+    if CLASS_ALIASES.get(class_id, class_id) == CLASS_REPLAY:
         _, body = _split_gbx(data)
         if len(body) < 8 or _U32.unpack_from(body, 0)[0] != CHUNK_REPLAY_MAP:
             raise ReplayError("the replay holds no map")

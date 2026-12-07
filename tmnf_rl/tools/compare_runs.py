@@ -1,4 +1,4 @@
-"""Compares training runs, ES and PPO: sample efficiency, wall time and lap times.
+"""Compares training runs, ES, PPO, A3C and TD3: sample efficiency, wall time and lap times.
 
     python -m tmnf_rl.tools.compare_runs runs/es_toy90-20261030-185734 runs/ppo_toy90-20261031-101500
     python -m tmnf_rl.tools.compare_runs runs/es_toy90-... runs/ppo_toy90-... --plot comparison.png
@@ -77,7 +77,7 @@ class Run:
     algorithm: str
     rows: list[Row]
     best_lap_ms: int | None
-    kind: str = "ppo"  # "es", "ppo" (Phase 2/3) or "phase4"
+    kind: str = "ppo"  # "es", "ppo" (Phase 2/3), "phase4", "a3c" or "td3"
     es_steps: int = 0  # a seeded Phase 4 run: the steps of the ES run that found its seed
     seeded: bool = False  # a Phase 4 run with a seed
 
@@ -107,6 +107,10 @@ def load_run(path: Path) -> Run:
     elif (path / "ppo_config.yaml").exists():
         algorithm = "ppo"
         rows = [_ppo_row(r) for r in records]
+    elif (path / "a3c_config.yaml").exists() or (path / "td3_config.yaml").exists():
+        # tmnf_rl.asyncrl: PPO's log columns, one row per iteration of iteration_steps training steps
+        algorithm = kind = "a3c" if (path / "a3c_config.yaml").exists() else "td3"
+        rows = [_ppo_row(r) for r in records]
     elif (path / "phase4_config.yaml").exists():
         seeded = bool(yaml.safe_load((path / "phase4_config.yaml").read_text()).get("seed_checkpoint"))
         algorithm, kind = ("ppo seeded" if seeded else "ppo scratch"), "phase4"
@@ -116,7 +120,8 @@ def load_run(path: Path) -> Run:
             es_steps = es_run["env_steps"] if es_run else 0
     else:
         raise SystemExit(
-            f"{path} is neither an ES nor a PPO run (no es_config.yaml, ppo_config.yaml or phase4_config.yaml)"
+            f"{path} is not an ES, PPO, A3C or TD3 run (no es_config.yaml, ppo_config.yaml, phase4_config.yaml, "
+            "a3c_config.yaml or td3_config.yaml)"
         )
     return Run(path, algorithm, rows, _int(records[-1].get("best_lap_ms", "")), kind, es_steps, seeded)
 
@@ -329,7 +334,7 @@ def plot(runs: list[Run], path: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("runs", type=Path, nargs="*", help="run directories (ES or PPO)")
+    parser.add_argument("runs", type=Path, nargs="*", help="run directories (ES, PPO, A3C or TD3)")
     parser.add_argument("--group", type=Path, help="also every run directory (one with a log.csv) inside this one")
     parser.add_argument("--plot", type=Path, help="write curves to this image (.png)")
     args = parser.parse_args()

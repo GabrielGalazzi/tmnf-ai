@@ -1,4 +1,6 @@
-"""Observation vector (plan section 1), every entry scaled to roughly [-1, 1].
+"""Observation vector, filled by name from the schema (tmnf_rl.env.schema), every entry scaled to roughly [-1, 1].
+
+Legacy schema (EnvConfig.observation "legacy", Phases 1-4):
 
 | block          | dims        | content                                            |
 |----------------|-------------|----------------------------------------------------|
@@ -16,21 +18,36 @@
 | rays           | 0 or 4      | wall distance 45 degrees outward from each wheel / ray_max_m (walls.py) |
 | prev_action    | 9 or 4      | one-hot; with analog steering: steering (-1 full left .. +1 full right), throttle one-hot |
 | progress       | 0 or 1      | fraction of the track done (Phase 1 only)          |
+
+Road schema ("road"): see schema._road for the list. Car features in the car
+frame, the last action_history actions, the road tensor (tmnf_rl.env.road)
+and the critic's privileged inputs (progress, map one-hot) at the end.
+`python -m tmnf_rl.tools.train_seeded` prints the schema at the start of a run.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 
-from .actions import BINARY, ActionSet
+from typing import TYPE_CHECKING
+
+from .actions import THROTTLES, ActionSet
 from .centerline import Centerline, Projection
 from .geometry import heading_2d, left_of, to_car_2d, world_to_local, xz
+from .road import RoadTensor
+from .schema import schema_for
 from .state import CarState
 from .walls import WallMap
+
+if TYPE_CHECKING:
+    from .config import EnvConfig
 
 VELOCITY_SCALE = 100.0  # m/s (360 km/h)
 ANGULAR_SPEED_SCALE = np.pi  # rad/s, yaw_rate and angular_velocity
 GEAR_SCALE = 5.0
+ACCEL_SCALE = 20.0  # m/s^2, accel_forward
 OBS_CLIP = 5.0
 WORLD_UP = np.array([0.0, 1.0, 0.0])
 
@@ -38,55 +55,41 @@ WORLD_UP = np.array([0.0, 1.0, 0.0])
 class ObservationBuilder:
     def __init__(
         self,
+        cfg: EnvConfig,
         centerline: Centerline,
-        lookahead_m: tuple[float, ...],
-        max_center_distance_m: float,
-        include_progress: bool,
         walls: WallMap | None = None,
-        ray_max_m: float = 50.0,
-        include_car_dynamics: bool = False,
-        actions: ActionSet = BINARY,
+        road: RoadTensor | None = None,
     ):
         self.centerline = centerline
-        self.lookahead_m = np.asarray(lookahead_m, dtype=np.float64)
+        self.lookahead_m = np.asarray(cfg.lookahead_m, dtype=np.float64)
         self.lookahead_scale = float(self.lookahead_m.max())
-        self.center_scale = max_center_distance_m
-        self.include_progress = include_progress
+        self.center_scale = cfg.max_center_distance_m
+        self.include_progress = cfg.include_progress
         self.walls = walls
-        self.ray_max_m = ray_max_m
-        self.include_car_dynamics = include_car_dynamics
-        self.actions = actions
+        self.ray_max_m = cfg.ray_max_m
+        self.include_car_dynamics = cfg.include_car_dynamics
+        self.actions: ActionSet = cfg.actions
+        self.road = road
+        self.map_slot = cfg.map_slot
+        self.action_history = cfg.action_history
+        self.schema = schema_for(cfg)
+        self.layout: dict[str, slice] = self.schema.layout
+        self.size = self.schema.size
+        if self.schema.name == "road" and (road is None or walls is None):
+            raise ValueError("the road observation needs a wall map (EnvConfig.walls) for its rays and road tensor")
 
-        sizes = {
-            "wheel_contact": 4,
-            "wheel_sliding": 4,
-            "track_angle": 2,
-            "velocity": 3,
-            "yaw_rate": 1,
-            "tilt": 3,
-            "angular_velocity": 3,
-            "gear": 1,
-            "turning_rate": 1,
-            "center_offset": 1,
-            "lookahead": 2 * len(self.lookahead_m),
-            "rays": 4,
-            "prev_action": actions.feature_size,
-        }
-        if not include_car_dynamics:
-            for name in ("tilt", "angular_velocity", "gear", "turning_rate"):
-                del sizes[name]
-        if walls is None:
-            del sizes["rays"]
-        if include_progress:
-            sizes["progress"] = 1
-        self.layout: dict[str, slice] = {}
-        start = 0
-        for name, n in sizes.items():
-            self.layout[name] = slice(start, start + n)
-            start += n
-        self.size = start
-
-    def build(self, state: CarState, proj: Projection, prev_action: int) -> np.ndarray:
+    def build(
+        self,
+        state: CarState,
+        proj: Projection,
+        prev_action: int,
+        history: Sequence[int] | None = None,
+        accel_forward: float = 0.0,
+    ) -> np.ndarray:
+        """The observation; history = the last actions, newest first (default: prev_action only),
+        accel_forward = change of forward velocity since the last step, m/s^2 (road schema)."""
+        if self.schema.name == "road":
+            return self._build_road(state, proj, history or (prev_action,), accel_forward)
         obs = np.zeros(self.size, dtype=np.float32)
         L = self.layout
 
@@ -100,12 +103,7 @@ class ObservationBuilder:
         obs[L["velocity"]] = np.array([forward, left, up]) / VELOCITY_SCALE
         obs[L["yaw_rate"]] = state.angular_speed[1] / ANGULAR_SPEED_SCALE
         if self.include_car_dynamics:
-            left, up, forward = world_to_local(state.rotation, WORLD_UP)
-            obs[L["tilt"]] = (forward, left, up)
-            left, up, forward = world_to_local(state.rotation, state.angular_speed)
-            obs[L["angular_velocity"]] = np.array([forward, left, up]) / ANGULAR_SPEED_SCALE
-            obs[L["gear"]] = state.gear / GEAR_SCALE
-            obs[L["turning_rate"]] = state.turning_rate
+            self._car_dynamics(obs, state)
         obs[L["center_offset"]] = proj.lateral / self.center_scale
 
         ahead = self.centerline.point_at(proj.s + self.lookahead_m)
@@ -120,10 +118,70 @@ class ObservationBuilder:
 
         return np.clip(obs, -OBS_CLIP, OBS_CLIP)
 
+    def _car_dynamics(self, obs: np.ndarray, state: CarState) -> None:
+        L = self.layout
+        left, up, forward = world_to_local(state.rotation, WORLD_UP)
+        obs[L["tilt"]] = (forward, left, up)
+        if self.include_car_dynamics:
+            left, up, forward = world_to_local(state.rotation, state.angular_speed)
+            obs[L["angular_velocity"]] = np.array([forward, left, up]) / ANGULAR_SPEED_SCALE
+            obs[L["gear"]] = state.gear / GEAR_SCALE
+            obs[L["turning_rate"]] = state.turning_rate
+
+    def _build_road(
+        self, state: CarState, proj: Projection, history: Sequence[int], accel_forward: float
+    ) -> np.ndarray:
+        obs = np.zeros(self.size, dtype=np.float32)
+        L = self.layout
+
+        heading = heading_2d(state.rotation)
+        left, up, forward = world_to_local(state.rotation, state.linear_speed)
+        obs[L["speed"]] = state.speed / VELOCITY_SCALE
+        obs[L["velocity"]] = np.array([forward, left, up]) / VELOCITY_SCALE
+        obs[L["accel_forward"]] = accel_forward / ACCEL_SCALE
+        obs[L["yaw_rate"]] = state.angular_speed[1] / ANGULAR_SPEED_SCALE
+        obs[L["track_angle"]] = (heading @ left_of(proj.tangent), heading @ proj.tangent)
+        obs[L["center_offset"]] = proj.lateral / self.center_scale
+        self._car_dynamics(obs, state)  # tilt always, the rest with include_car_dynamics
+        obs[L["wheel_contact"]] = state.wheel_contact
+        obs[L["wheel_sliding"]] = state.wheel_sliding
+        obs[L["rays"]] = self.walls.wheel_rays(state.position, heading, self.ray_max_m) / self.ray_max_m
+
+        k = self.action_history
+        recent = list(history[:k]) + [self.actions.no_op] * (k - len(history))
+        if self.actions.analog:
+            obs[L["action_steer"]] = [self.actions.steer(a) for a in recent]
+            throttle = np.zeros((k, len(THROTTLES)), dtype=np.float32)
+            throttle[np.arange(k), [a % len(THROTTLES) for a in recent]] = 1.0
+            obs[L["action_throttle"]] = throttle.ravel()
+        else:
+            onehot = np.zeros((k, self.actions.n), dtype=np.float32)
+            onehot[np.arange(k), recent] = 1.0
+            obs[L["action"]] = onehot.ravel()
+
+        obs[L["road"]] = self.road.features(state, proj.s).ravel()
+        obs[L["progress"]] = proj.s / self.centerline.length
+        obs[L["map"].start + self.map_slot] = 1.0
+        return np.clip(obs, -OBS_CLIP, OBS_CLIP)
+
+    # ------------------------------------------------------------------ for the hand-written controller
+
+    @property
+    def lookahead_distances(self) -> np.ndarray:
+        """Distances ahead along the line of the points lookahead_points returns, metres."""
+        return self.road.offsets_m if self.schema.name == "road" else self.lookahead_m
+
     def lookahead_points(self, obs: np.ndarray) -> np.ndarray:
         """(K, 2) lookahead points in metres, (forward, left), from an observation."""
+        if self.schema.name == "road":
+            return self.road_tensor(obs)[:, :2] * self.road.extent_m
         return obs[self.layout["lookahead"]].reshape(-1, 2) * self.lookahead_scale
+
+    def road_tensor(self, obs: np.ndarray) -> np.ndarray:
+        """(road_points, 8) road tensor of an observation (road schema)."""
+        return obs[..., self.layout["road"]].reshape(*obs.shape[:-1], self.schema.road_points, -1)
 
     def forward_speed(self, obs: np.ndarray) -> float:
         """Forward speed in m/s from an observation."""
         return float(obs[self.layout["velocity"]][0] * VELOCITY_SCALE)
+

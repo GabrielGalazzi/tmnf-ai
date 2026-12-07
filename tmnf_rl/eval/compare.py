@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from tmnf_rl.env import EnvConfig, TMNFEnv
-from tmnf_rl.es.policy import MLPPolicy
+from tmnf_rl.nets.policies import load_policy
 
 from .rollout import EpisodeResult
 
@@ -70,7 +70,7 @@ def resolve_checkpoint(path: Path) -> Path:
     return path
 
 
-def checkpoint_label(policy: MLPPolicy) -> str:
+def checkpoint_label(policy) -> str:
     """What a checkpoint is, from its meta: e.g. "es, generation 120" or "ppo seeded, iteration 40"."""
     meta = policy.meta
     kind = meta.get("source", "?")
@@ -82,29 +82,44 @@ def checkpoint_label(policy: MLPPolicy) -> str:
     return kind
 
 
-def load_for_eval(path: Path, config: Path | None = None, **overrides) -> tuple[MLPPolicy, EnvConfig]:
-    """The policy and its env config (`config`, or the one saved next to it), checked to fit each other."""
-    policy = MLPPolicy.load(path)
+def check_fits(policy, env: TMNFEnv, path: Path, config_path: Path) -> None:
+    """Raises ValueError unless the policy reads the env's actor inputs (size and, if recorded, schema) and
+    acts in its action space."""
+    if (policy.spec.obs_size, policy.spec.n_actions) != (env.actor_size, env.action_space.n):
+        raise ValueError(
+            f"{path} expects {policy.spec.obs_size} observations and {policy.spec.n_actions} actions, but "
+            f"{config_path} gives {env.actor_size} and {env.action_space.n} "
+            "(different observation, lookahead_m, include_progress or analog_steer_step?)"
+        )
+    levels = getattr(policy.spec, "steer_levels", None)  # a continuous-action policy (TD3) maps onto them
+    if levels is not None and tuple(levels) != tuple(env.actions.steer_levels):
+        raise ValueError(f"{path} steers by the levels {list(levels)}, but {config_path} gives "
+                         f"{list(env.actions.steer_levels)} (different analog_steer_step, steer_levels or steer_values?)")
+    recorded = policy.meta.get("obs_schema")
+    actor = [f for f in env.schema.as_list() if f[3] != "privileged"]
+    if recorded is not None and [f for f in recorded if f[3] != "privileged"] != actor:
+        raise ValueError(f"{path} was trained on another observation schema than {config_path} builds")
+
+
+def load_for_eval(path: Path, config: Path | None = None, **overrides) -> tuple[object, EnvConfig]:
+    """The policy (MLPPolicy or SimbaPolicy) and its env config (`config`, or the one saved next to it), checked
+    to fit each other."""
+    policy = load_policy(path)
     config_path = config or path.parent / policy.meta.get("env_config", "env_config.yaml")
     if not config_path.exists():
         raise ValueError(f"no env config for {path} at {config_path}; pass one")
     env_cfg = EnvConfig.from_yaml(config_path, **overrides)
-    env = TMNFEnv(env_cfg)  # does not connect
-    if (policy.spec.obs_size, policy.spec.n_actions) != (env.observation_space.shape[0], env.action_space.n):
-        raise ValueError(
-            f"{path} expects {policy.spec.obs_size} observations and {policy.spec.n_actions} actions, but "
-            f"{config_path} gives {env.observation_space.shape[0]} and {env.action_space.n}"
-        )
+    check_fits(policy, TMNFEnv(env_cfg), path, config_path)  # the env does not connect
     return policy, env_cfg
 
 
 def evaluate_policy(
-    policy: MLPPolicy, env_cfg: EnvConfig, episodes: int, ports: Sequence[int] | None = None
+    policy, env_cfg: EnvConfig, episodes: int, ports: Sequence[int] | None = None
 ) -> list[EpisodeResult]:
     """`episodes` greedy episodes with env seeds 0 .. episodes - 1, spread over the game instances."""
     from tmnf_rl.es.pool import make_evaluator  # not at the top: tmnf_rl.es imports this package
 
-    with make_evaluator(env_cfg, policy.spec, ports) as evaluator:
+    with make_evaluator(env_cfg, policy.spec, ports, policy.norm) as evaluator:
         return evaluator.evaluate([policy.params] * episodes, list(range(episodes)))
 
 

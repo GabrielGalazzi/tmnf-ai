@@ -1,0 +1,62 @@
+# Curriculum, map 1 of 3: "Level 3", from scratch (train_control.md, step 3). Drift reward on, falling
+# off the platform ends the episode with -10. Maps 2 and 3 load this run's network, so keep the
+# network and normalization settings below the same in all three curriculum configs.
+#   python -m tmnf_rl.tools.train_seeded --config configs/ppo_curriculum_level3.yaml --run-dir runs/curriculum/1_level3
+
+env: configs/level3.yaml
+group: curriculum
+
+# Each map's rewards divided by a running std of its discounted returns: the critic sees returns of the
+# same scale on every map of the curriculum (the statistics move with the network to the next map).
+reward_scaling: true
+
+total_steps: 5000000  # extend with --resume <run> --total-steps N
+n_steps: 512          # per instance per iteration: 4096 steps per update with 8 instances
+
+learning_rate: 0.0001
+epochs: 10
+minibatches: 4
+gamma: 0.99
+gae_lambda: 0.95
+clip_coef: 0.1
+vf_coef: 0.5
+max_grad_norm: 0.5
+target_kl: null
+ent_coef: 0.001
+ent_coef_final: 0.001
+ent_anneal_steps: 0
+seed: 0
+
+# The road-and-car network (tmnf_rl.nets.simba), actor and critic separate: road encoder Conv1D(8 -> 64,
+# k3) -> Conv1D(64 -> 64, k3, s2) -> Linear 256; car encoder MLP -> 256; LayerNorm + Linear 256; 3
+# pre-LayerNorm residual blocks 256 -> 1024 -> 256; final LayerNorm. 2,048,447 actor and 2,034,817
+# critic parameters (the critic's car encoder also reads progress and the map one-hot).
+# Measured 2026-11-01: an update of 8 x 512 samples x 10 epochs takes 1.0 s on the RTX 4070, 12 s on 4
+# CPU threads (6 s on 16); the numpy actor in a worker takes 0.45 ms per observation.
+network: simba
+width: 256
+blocks: 3
+expansion: 4
+road_channels: 64
+device: cuda          # falls back to the CPU (with a warning) without a GPU
+torch_threads: 4
+
+# Running mean/std of the continuous inputs (wheel flags and one-hots pass unchanged), clipped to
+# +-5; the road tensor's 32 points share one statistic per road feature.
+obs_norm: true
+obs_norm_clip: 5.0
+obs_norm_share_road: true
+freeze_obs_norm: false
+
+eval_every: 25
+checkpoint_every: 100   # policy_iNNNN.npz is 8 MB with this network
+stop_after_finishes: 0
+collapse_window: 5
+
+ports: [8478, 8479, 8480, 8481, 8482, 8483, 8484, 8485]   # python -m tmnf_rl.tools.launch --n 8
+
+# From scratch: no seed, distillation, warm-up or KL anchor.
+seed_checkpoint: null
+distill_steps: 0
+critic_warmup_steps: 0
+kl_anchor_coef: 0.0

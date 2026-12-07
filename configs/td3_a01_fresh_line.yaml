@@ -1,0 +1,92 @@
+# TD3 on A01 from scratch, held tightly to the line: td3_a01_fresh_speedslide.yaml (as run in
+# runs/a01_fresh/td3_cuda) with ppo_a01_fresh_line.yaml's env and rewards (no wall ending; a horizontal
+# center-distance penalty, full at 5 m, 0.1 per step, 0.3 on the first descent). See the comments there.
+#   python -m tmnf_rl.tools.train_td3 --config configs/td3_a01_fresh_line.yaml --run-dir runs/a01_fresh/td3_line
+#   python -m tmnf_rl.tools.compare_runs --group runs/a01_fresh
+# A01 is not loaded by command: put every instance in a race on A01 (campaign menu) first.
+env: configs/a01_road.yaml
+env_overrides:
+  # As in ppo_a01_fresh_line.yaml (a test keeps them equal).
+  speedslide_reward_per_m: 0.4
+  speedslide_min_kmh: 400.0
+  speedslide_tolerance: 1.0
+  slide_reward_per_kmh: 0.0
+  landing_bonus: 0.0
+  finish_air_bonus_per_s: 12.5
+  wall_contact_penalty: 5.0
+  wall_contact_zones_m:
+    - [405, 605]
+  wall_contact_ends: false
+  wall_contact_refund_penalties: false
+  center_distance_penalty: 0.1
+  center_distance_full_m: 5.0
+  center_distance_horizontal: true
+  center_distance_zones_m:
+    - [340, 620, 0.3]
+  strict_map: true
+group: a01_fresh
+
+reward_scaling: true
+
+total_steps: 10000000
+# Per rollout job: an instance picks up the actor's newest weights every n_steps steps. 256 (was 64) so that
+# n_step's windows are cut at a job's end for 19 of every 256 transitions, not 19 of 64.
+n_steps: 256
+
+# As td3_a01_fresh_speedslide.yaml (see the comments there).
+learning_rate: 0.0001
+critic_learning_rate: null
+batch_size: 256
+buffer_size: 1000000
+# 100k (was 25k): the random warm-up runs at ~2,700 steps/s (no learner), so this costs under a minute, and the
+# critic's first view of the actions comes from 4x more varied driving instead of mostly the actor's first guess.
+learning_starts: 100000
+# Exploration and the actor's tanh (2026-11-05, values Claude's choice). runs/a01_fresh/td3_line and td3_line2
+# (noise 0.1, independent per step, no penalty) both settled within ~10k updates on one action, steering into
+# the start's wall at ~10 m: actor outputs before tanh reached +-4 to +-12 (tanh slope ~0.01, so the actor's
+# gradient vanished), N(0, 0.1) on full lock only reached -1 to -0.8, redrawn every 50 ms it averaged out, and
+# the random warm-up (a new action every step) drove ~0.7 m, so the critic never saw the car drive on.
+# Now: noise std 0.3, correlated over ~1 s (AR(1), 0.95 per step), random warm-up actions held ~1 s on
+# average, and a penalty that keeps the outputs before tanh within ~+-2 (tanh 0.964 still plays full lock).
+exploration_noise: 0.3
+exploration_noise_corr: 0.95
+preact_penalty: 1.0
+preact_limit: 2.0
+# runs/a01_fresh/td3_line3 (the settings above, 1-step targets; stopped at 90k steps) still crashed at ~11 m
+# every episode, although the warm-up now drove (20% of its steps past 20 m, up to 123 m; straight +
+# accelerate paid +0.015 per step, full lock -0.023): its critic at the start line was flat in the action
+# (min Q -1.093 at full left, -1.128 straight; 0.12 across throttle). One 50 ms action changes little when
+# the policy takes over after it. With 20-step targets (1 s, the noise's correlation time) the critic sees
+# what a held deviation leads to.
+n_step: 20
+updates_per_step: 0.04   # ~725 steps/s with 8 instances in runs/a01_fresh/td3_cuda
+gamma: 0.99
+tau: 0.005
+policy_delay: 2
+policy_noise: 0.2
+noise_clip: 0.5
+max_grad_norm: null
+seed: 0
+init_steer_beta: 0.5
+replay_save: true        # replay.npz when the run stops (also on Ctrl+C), loaded by --resume
+replay_save_every: 0
+
+network: simba
+width: 256
+blocks: 3
+expansion: 4
+road_channels: 64
+device: cuda
+torch_threads: 4
+
+obs_norm: true
+obs_norm_clip: 5.0
+obs_norm_share_road: true
+freeze_obs_norm: false
+
+iteration_steps: 4096
+eval_every: 25
+checkpoint_every: 100
+stop_after_finishes: 0
+
+ports: [8478, 8479, 8480, 8481, 8482, 8483, 8484, 8485]   # python -m tmnf_rl.tools.launch --n 8

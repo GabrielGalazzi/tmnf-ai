@@ -1,0 +1,55 @@
+# Stage 1 A/B: the PPO of runs/phase4/scratch (configs/phase4_scratch.yaml as run: a01_x20, 8
+# instances, lr 1e-4, clip 0.1, entropy 0.001, 256x256 tanh) from scratch, with the road
+# observation (configs/a01_road.yaml) and observation normalization. Nothing else differs, so the
+# comparison with runs/phase4/scratch (best lap 24.42 s; first training lap under 25 s at 0.77 M
+# steps, 24.50 s by ~5 M) isolates the observation and its normalization.
+# Every key is a field of tmnf_rl.ppo.config.Phase4Config.
+#   python -m tmnf_rl.tools.train_seeded --config configs/ppo_a01_road.yaml
+#   python -m tmnf_rl.tools.compare_runs runs/phase4/scratch runs/stage1/<run> --plot runs/stage1/curves.png
+# a01_road.yaml has no `map`: put every instance in a race on A01 (campaign menu) before starting.
+
+env: configs/a01_road.yaml
+group: stage1         # runs/stage1/ppo_a01_road-<date>-<time>
+
+total_steps: 5000000  # a short A/B: the Phase 4 runs gained little after ~5 M (24.50 -> 24.43 s)
+n_steps: 512          # per instance per iteration: 4096 steps per update with 8 instances
+
+learning_rate: 0.0001
+epochs: 10
+minibatches: 4
+gamma: 0.99
+gae_lambda: 0.95
+clip_coef: 0.1
+vf_coef: 0.5
+max_grad_norm: 0.5
+target_kl: null
+ent_coef: 0.001
+ent_coef_final: 0.001
+ent_anneal_steps: 0
+seed: 0
+
+# Actor 301 -> 256 -> 256 -> 63 (the actor's inputs), critic 310 -> 256 -> 256 -> 1 (plus progress
+# and the map one-hot).
+hidden: [256, 256]
+activation: tanh
+torch_threads: 4
+
+# Running mean/std of the continuous inputs (wheel flags and one-hots pass unchanged), clipped to
+# +-5; the road tensor's 32 points share one statistic per road feature.
+obs_norm: true
+obs_norm_clip: 5.0
+obs_norm_share_road: true
+freeze_obs_norm: false
+
+eval_every: 25
+checkpoint_every: 25
+stop_after_finishes: 0
+collapse_window: 5
+
+ports: [8478, 8479, 8480, 8481, 8482, 8483, 8484, 8485]   # python -m tmnf_rl.tools.launch --n 8
+
+# From scratch: no seed, distillation, warm-up or KL anchor.
+seed_checkpoint: null
+distill_steps: 0
+critic_warmup_steps: 0
+kl_anchor_coef: 0.0

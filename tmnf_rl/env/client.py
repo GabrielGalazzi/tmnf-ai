@@ -15,7 +15,7 @@ import struct
 import time
 from dataclasses import dataclass
 
-from .protocol import DEFAULT_PORT, PROTOCOL_VERSION, GameState, Msg
+from .protocol import DEFAULT_PORT, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, GameState, Msg
 from .state import STATE_STRUCT, CarState
 
 log = logging.getLogger(__name__)
@@ -49,6 +49,7 @@ class TMIClient:
         self.last_state: CarState | None = None  # state of the pending step, if any
         self._sock: socket.socket | None = None
         self._queued_step: CarState | None = None  # S_STEP that arrived while awaiting a reply
+        self.plugin_version = PROTOCOL_VERSION  # what the plugin's hello said
 
     # ------------------------------------------------------------------ connection
 
@@ -87,11 +88,12 @@ class TMIClient:
             self.close()
             raise TMIError(f"expected hello from the plugin, got message {tag}")
         version, game_state = self._read_struct("<ii")
-        if version != PROTOCOL_VERSION:
+        if not MIN_PROTOCOL_VERSION <= version <= PROTOCOL_VERSION:
             self.close()
             raise TMIError(
                 f"plugin protocol v{version}, client v{PROTOCOL_VERSION}: reinstall plugin/TMRLBridge.as"
             )
+        self.plugin_version = version
         self.pending = True
         log.info("connected to TMRL Bridge on port %d (game state %d)", self.port, game_state)
         return game_state
@@ -231,6 +233,25 @@ class TMIClient:
         self._request(struct.pack("<ii", Msg.C_REWIND, len(state)) + state)
         (ok,) = self._read_struct("<i")
         return bool(ok)
+
+    def save_slot(self, slot: int) -> bool:
+        """Keeps a savestate of the current tick inside the game (protocol 2), never serialized."""
+        self._require_protocol(2, "save_slot")
+        self._request(struct.pack("<ii", Msg.C_SAVE_SLOT, slot))
+        (ok,) = self._read_struct("<i")
+        return bool(ok)
+
+    def rewind_slot(self, slot: int) -> bool:
+        """Rewinds to a state kept by save_slot(). False if not in a race or the slot is empty."""
+        self._require_protocol(2, "rewind_slot")
+        self._request(struct.pack("<ii", Msg.C_REWIND_SLOT, slot))
+        (ok,) = self._read_struct("<i")
+        return bool(ok)
+
+    def _require_protocol(self, version: int, what: str) -> None:
+        if self.plugin_version < version:
+            raise TMIError(f"{what} needs plugin protocol v{version} (the game runs v{self.plugin_version}): "
+                           "run python -m tmnf_rl.tools.install_plugin while nothing is training")
 
     def get_map(self) -> MapInfo:
         self._request(struct.pack("<i", Msg.C_GET_MAP))

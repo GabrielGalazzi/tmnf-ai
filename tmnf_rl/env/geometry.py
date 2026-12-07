@@ -69,6 +69,17 @@ def slip_angle_deg(rotation: np.ndarray, velocity: np.ndarray) -> float:
     return float(np.degrees(np.arctan2(left, forward)))
 
 
+def in_polygon(point_xz: np.ndarray, polygon: np.ndarray) -> bool:
+    """Whether a world (x, z) point lies inside a polygon of (x, z) vertices (even-odd rule)."""
+    x, z = point_xz
+    a = np.asarray(polygon, dtype=float)
+    b = np.roll(a, -1, axis=0)
+    crosses = (a[:, 1] > z) != (b[:, 1] > z)  # edges spanning the point's z
+    with np.errstate(divide="ignore", invalid="ignore"):
+        x_at = a[:, 0] + (z - a[:, 1]) * (b[:, 0] - a[:, 0]) / (b[:, 1] - a[:, 1])
+    return bool(np.count_nonzero(crosses & (x < x_at)) % 2)
+
+
 def to_car_2d(points_xz: np.ndarray, origin_xz: np.ndarray, heading: np.ndarray) -> np.ndarray:
     """Expresses world (x, z) points as (forward, left) metres relative to the car."""
     d = np.asarray(points_xz) - origin_xz

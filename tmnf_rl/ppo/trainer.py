@@ -9,6 +9,10 @@ deployed and as tmnf_rl.tools.evaluate plays it), the counterpart of the ES
 center evaluation; each instance gets its own env seed, so with
 first_steer_noise the greedy episodes start differently.
 
+With obs_norm, the learner merges each batch's observations into the
+running statistics after the update (unless freeze_obs_norm), and the
+workers receive them with the weights; the policy files carry them.
+
 Run directory:
     ppo_config.yaml, env_config.yaml   the configs as used
     log.csv                            one row per iteration
@@ -30,7 +34,7 @@ import math
 import os
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +44,8 @@ from torch import nn
 
 from tmnf_rl.env import EnvConfig, TMNFEnv
 from tmnf_rl.es.policy import MLPSpec
+from tmnf_rl.nets.policies import spec_from_dict, spec_to_dict
+from tmnf_rl.nets.simba import SimbaSpec
 from tmnf_rl.es.trainer import _append_csv, _duration, _plain, check_instances_agree
 from tmnf_rl.eval.rollout import EpisodeResult
 
@@ -54,6 +60,7 @@ _ROLLOUT, _EVAL, _SHUFFLE = 1, 2, 3
 
 _COUNTERS = (
     "iteration", "train_steps", "env_steps", "episodes", "wall_s", "best_return", "best_lap_ms", "finish_streak",
+    "map_slots", "obs_schema",
 )
 
 
@@ -69,37 +76,89 @@ class TrainState:
     best_return: float = -math.inf  # best greedy episode
     best_lap_ms: int | None = None  # fastest finish of any episode, training or greedy
     finish_streak: int = 0  # consecutive evaluations in which every greedy episode finished
+    # The critic's map one-hot: map name -> slot (EnvConfig.map_slot), kept for the life of the run.
+    map_slots: dict = field(default_factory=dict)
+    obs_schema: list | None = None  # ObservationSchema.as_list() of the run's env, also in every policy file
 
     @property
     def spec(self) -> MLPSpec:
         return self.agent.spec
+
+    def policy_meta(self) -> dict:
+        """What every exported policy records about its inputs."""
+        return {"obs_schema": self.obs_schema, "map_slots": self.map_slots}
 
 
 def make_optimizer(cfg: PPOConfig, agent: ActorCritic) -> torch.optim.Optimizer:
     return torch.optim.Adam(agent.parameters(), lr=cfg.learning_rate, eps=1e-5)
 
 
+def resolve_device(name: str) -> torch.device:
+    """cpu, cuda (the CPU, with a warning, if there is no GPU) or auto."""
+    if name == "cpu":
+        return torch.device("cpu")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if name == "cuda":
+        log.warning("device: cuda, but torch sees no GPU: the learner runs on the CPU")
+    return torch.device("cpu")
+
+
 # ---------------------------------------------------------------------- run directory
+
+
+def policy_spec(cfg: PPOConfig, env: TMNFEnv) -> MLPSpec | SimbaSpec:
+    """The actor's network for this config and env (the critic's follows from it)."""
+    if cfg.network == "simba":
+        if env.schema.name != "road":
+            raise ValueError("network: simba needs the road observation (observation: road in the env config)")
+        return SimbaSpec(env.actor_size, int(env.action_space.n), env.schema.car_size, env.schema.road_points,
+                         width=cfg.width, blocks=cfg.blocks, expansion=cfg.expansion, road_channels=cfg.road_channels)
+    return MLPSpec(env.actor_size, int(env.action_space.n), cfg.hidden, cfg.activation)
+
+
+def initial_agent(cfg: PPOConfig, env: TMNFEnv) -> ActorCritic:
+    """The actor reads the env's actor inputs, the critic all of them (privileged ones included); on cfg.device.
+    With init_steer_beta the actor starts from that steering distribution instead of a uniform one."""
+    slots = env.schema.norm_slots(cfg.obs_norm_share_road) if cfg.obs_norm else None
+    agent = ActorCritic.initial(policy_spec(cfg, env), cfg.seed, env.observation_space.shape[0], slots,
+                                cfg.obs_norm_clip)
+    if cfg.init_steer_beta is not None:
+        agent.set_action_prior(env.actions.steer_prior(cfg.init_steer_beta))
+    return agent.to(resolve_device(cfg.device))
+
+
+def run_inputs(env: TMNFEnv) -> dict:
+    """TrainState fields describing the run's inputs: the map-slot table and the observation schema."""
+    return {"map_slots": {env.map_key: env.cfg.map_slot}, "obs_schema": env.schema.as_list()}
 
 
 def start_run(cfg: PPOConfig, env_cfg: EnvConfig, run_dir: Path) -> TrainState:
     """Creates the run directory and the initial networks."""
     env = TMNFEnv(env_cfg)  # loads the center line, does not connect
-    spec = MLPSpec(env.observation_space.shape[0], int(env.action_space.n), cfg.hidden, cfg.activation)
-    agent = ActorCritic.initial(spec, cfg.seed)
+    agent = initial_agent(cfg, env)
     run_dir.mkdir(parents=True, exist_ok=False)
     save_configs(run_dir, cfg, env_cfg)
-    state = TrainState(agent, make_optimizer(cfg, agent))
+    state = TrainState(agent, make_optimizer(cfg, agent), **run_inputs(env))
     save_state(run_dir, state)
     return state
+
+
+def load_agent(data: dict, device: str = "cpu") -> ActorCritic:
+    """The agent of a loaded state.pt (any phase, network and normalization), on `device`."""
+    agent = ActorCritic.from_saved(spec_from_dict(data["spec"]), data.get("agent_config"), data["agent"])
+    return agent.to(resolve_device(device))
+
+
+def load_state_file(path: Path) -> dict:
+    return torch.load(path, weights_only=True, map_location="cpu")
 
 
 def load_run(run_dir: Path) -> tuple[PPOConfig, EnvConfig, TrainState]:
     cfg = PPOConfig.from_yaml(run_dir / "ppo_config.yaml")
     env_cfg = EnvConfig.from_yaml(run_dir / "env_config.yaml")
-    data = torch.load(run_dir / "state.pt", weights_only=True)
-    agent = ActorCritic(MLPSpec(**data["spec"]))
-    agent.load_state_dict(data["agent"])
+    data = load_state_file(run_dir / "state.pt")
+    agent = load_agent(data, cfg.device)
     optimizer = make_optimizer(cfg, agent)
     optimizer.load_state_dict(data["optimizer"])
     return cfg, env_cfg, TrainState(agent, optimizer, **data["counters"])
@@ -113,7 +172,8 @@ def save_configs(run_dir: Path, cfg: PPOConfig, env_cfg: EnvConfig) -> None:
 
 def save_state(run_dir: Path, state: TrainState) -> None:
     data = {
-        "spec": dataclasses.asdict(state.spec),
+        "spec": spec_to_dict(state.spec),
+        "agent_config": state.agent.saved_config(),
         "agent": state.agent.state_dict(),
         "optimizer": state.optimizer.state_dict(),
         "counters": {name: getattr(state, name) for name in _COUNTERS},
@@ -185,12 +245,15 @@ class Batch:
 
 
 def make_batch(agent: ActorCritic, segments: Sequence[Segment], gamma: float, lam: float) -> Batch:
-    obs = torch.as_tensor(np.concatenate([s.obs for s in segments]))
-    actions = torch.as_tensor(np.concatenate([s.actions for s in segments]))
+    """The PPO batch, on the agent's device."""
+    device = agent.device
+    obs = torch.as_tensor(np.concatenate([s.obs for s in segments]), device=device)
+    actions = torch.as_tensor(np.concatenate([s.actions for s in segments]), device=device)
     with torch.no_grad():
         log_probs = torch.log_softmax(agent.logits(obs), -1).gather(1, actions[:, None]).squeeze(1)
-        values = agent.value(obs).double().numpy()
-        next_values = agent.value(torch.as_tensor(np.concatenate([s.next_obs for s in segments]))).double().numpy()
+        values = agent.value(obs).double().cpu().numpy()
+        next_obs = torch.as_tensor(np.concatenate([s.next_obs for s in segments]), device=device)
+        next_values = agent.value(next_obs).double().cpu().numpy()
     advantages, start = [], 0
     for s in segments:
         end = start + len(s)
@@ -205,8 +268,8 @@ def make_batch(agent: ActorCritic, segments: Sequence[Segment], gamma: float, la
         obs=obs,
         actions=actions,
         log_probs=log_probs,
-        advantages=torch.as_tensor((adv - adv.mean()) / (adv.std() + 1e-8), dtype=torch.float32),
-        returns=torch.as_tensor(returns, dtype=torch.float32),
+        advantages=torch.as_tensor((adv - adv.mean()) / (adv.std() + 1e-8), dtype=torch.float32, device=device),
+        returns=torch.as_tensor(returns, dtype=torch.float32, device=device),
         explained_variance=float(1 - (returns - values).var() / var) if var > 0 else float("nan"),
     )
 
@@ -234,7 +297,7 @@ def ppo_update(
         epoch_kl = []
         perm = rng.permutation(n)
         for start in range(0, n, size):
-            idx = torch.as_tensor(perm[start : start + size])
+            idx = torch.as_tensor(perm[start : start + size], device=batch.obs.device)
             log_p = torch.log_softmax(agent.logits(batch.obs[idx]), -1)
             new_log_probs = log_p.gather(1, batch.actions[idx, None]).squeeze(1)
             entropy = -(log_p.exp() * log_p).sum(-1).mean()
@@ -281,18 +344,20 @@ def train(cfg: PPOConfig, run_dir: Path, state: TrainState, collector: Collector
     """Runs iterations up to cfg.total_steps training steps or the stop criterion, updating state in place."""
     n = collector.n_instances
     if state.iteration == 0 and n > 1:
-        check_instances_agree(collector, state.agent.policy_params(), eval_seed(cfg, 0, 0))
+        check_instances_agree(collector, state.agent.policy_params(), eval_seed(cfg, 0, 0), state.agent.policy_norm())
 
     while state.train_steps < cfg.total_steps:
         t0 = time.perf_counter()
         it = state.iteration
         segments = collector.collect(
-            state.agent.policy_params(), cfg.n_steps, [rollout_seed(cfg, it, k) for k in range(n)]
+            state.agent.policy_params(), cfg.n_steps, [rollout_seed(cfg, it, k) for k in range(n)],
+            norm=state.agent.policy_norm(),
         )
         batch = make_batch(state.agent, segments, cfg.gamma, cfg.gae_lambda)
         ent_coef = cfg.entropy_coef(state.train_steps)
         rng = np.random.default_rng(_seed(cfg, _SHUFFLE, it))
         stats = ppo_update(state.agent, state.optimizer, batch, cfg, ent_coef, rng)
+        update_obs_norm(cfg, state.agent, batch)
 
         state.iteration += 1
         state.train_steps += len(batch)
@@ -301,7 +366,7 @@ def train(cfg: PPOConfig, run_dir: Path, state: TrainState, collector: Collector
         evals: list[EpisodeResult] = []
         if last or (cfg.eval_every > 0 and state.iteration % cfg.eval_every == 0):
             seeds = [eval_seed(cfg, state.iteration, k) for k in range(n)]
-            evals = collector.evaluate(state.agent.policy_params(), seeds)
+            evals = collector.evaluate(state.agent.policy_params(), seeds, norm=state.agent.policy_norm())
         elapsed = time.perf_counter() - t0
 
         state.env_steps += len(batch) + sum(r.steps for r in evals)
@@ -310,7 +375,7 @@ def train(cfg: PPOConfig, run_dir: Path, state: TrainState, collector: Collector
         laps = [r.finish_time_ms for r in [*episodes, *evals] if r.finished]
         if laps and (state.best_lap_ms is None or min(laps) < state.best_lap_ms):
             state.best_lap_ms = min(laps)
-        meta = {"iteration": state.iteration, "train_steps": state.train_steps}
+        meta = {"iteration": state.iteration, "train_steps": state.train_steps, **state.policy_meta()}
         if evals:
             best = max(evals, key=lambda r: r.total_reward)
             if best.total_reward > state.best_return:
@@ -334,6 +399,12 @@ def train(cfg: PPOConfig, run_dir: Path, state: TrainState, collector: Collector
     return state
 
 
+def update_obs_norm(cfg: PPOConfig, agent: ActorCritic, batch: Batch) -> None:
+    """Merges the batch's raw observations into the normalization statistics, after the update that used them."""
+    if cfg.obs_norm and not cfg.freeze_obs_norm:
+        agent.update_obs_norm(batch.obs)
+
+
 def _save_policy(path: Path, agent: ActorCritic, meta: dict, result: EpisodeResult | None) -> None:
     agent.policy(
         {
@@ -346,7 +417,7 @@ def _save_policy(path: Path, agent: ActorCritic, meta: dict, result: EpisodeResu
     ).save(path)
 
 
-END_REASONS = ("finished", "off_track", "no_progress", "left_race", "time_limit")  # EpisodeResult.reason
+END_REASONS = ("finished", "fell", "wall", "off_track", "no_progress", "left_race", "time_limit")  # EpisodeResult.reason
 
 
 def _end_counts(episodes: list[EpisodeResult]) -> dict[str, int]:
@@ -359,6 +430,22 @@ def _end_counts(episodes: list[EpisodeResult]) -> dict[str, int]:
 def _zone_slips(episodes: list[EpisodeResult]) -> list[float]:
     """Mean |slip angle| in the slide zones, of the episodes that reached one."""
     return [r.zone_slip_deg for r in episodes if r.zone_slip_deg is not None]
+
+
+def speedslide_ratios(episodes: list[EpisodeResult]) -> list[float]:
+    """Mean |slip| / perfect speedslide angle, of the episodes where the speedslide reward applied."""
+    return [r.speedslide_ratio for r in episodes if r.speedslide_ratio is not None]
+
+
+def ghost_leads(episodes: list[EpisodeResult]) -> list[float]:
+    """Seconds ahead of the reference ghost where each episode ended; empty without a ghost."""
+    return [r.ghost_lead_s for r in episodes if r.ghost_lead_s is not None]
+
+
+def final_air_seconds(episodes: list[EpisodeResult]) -> list[float]:
+    """Longest final-jump flight (s) of each finished episode; empty if none flew in a final jump."""
+    airs = [r.final_air_ms / 1000 for r in episodes if r.finished]
+    return airs if any(airs) else []
 
 
 def _log_row(
@@ -376,6 +463,9 @@ def _log_row(
     steps = batch_size + sum(r.steps for r in evals)
     ends = _end_counts(episodes)
     slips = _zone_slips(episodes)
+    airs = final_air_seconds(episodes)
+    ratios = speedslide_ratios(episodes)
+    leads = ghost_leads(episodes)
     return {
         "iteration": state.iteration,
         "train_steps": state.train_steps,
@@ -393,9 +483,22 @@ def _log_row(
         **{f"ends_{reason}": ends[reason] for reason in END_REASONS if reason != "finished"},
         "end_progress_mean": round(float(np.mean([r.progress for r in episodes])), 4) if episodes else "",
         "landing_bonuses": sum(r.landing_bonus for r in [*episodes, *evals]),  # training and greedy
+        # Finished training episodes: mean of their longest flight from the final jump on
+        "final_air_s": round(float(np.mean(airs)), 3) if airs else "",
         # Slide zones (training episodes): reward earned there, and mean |slip angle| in them
         "slide_reward_mean": round(float(np.mean([r.slide_reward for r in episodes])), 4) if episodes else "",
         "zone_slip_deg": round(float(np.mean(slips)), 3) if slips else "",
+        "drift_reward_mean": round(float(np.mean([r.drift_reward for r in episodes])), 4) if episodes else "",
+        # Speedslide reward per training episode, and |slip| / perfect angle where it applied (1 = perfect)
+        "speedslide_reward_mean": round(float(np.mean([r.speedslide_reward for r in episodes])), 4) if episodes else "",
+        "speedslide_ratio": round(float(np.mean(ratios)), 3) if ratios else "",
+        # Wall contacts per training episode (anywhere on the line), and the penalty paid for them in the zones
+        "wall_hits_mean": round(float(np.mean([len(r.wall_hits_m) for r in episodes])), 3) if episodes else "",
+        "wall_penalty_mean": round(float(np.mean([r.wall_penalty for r in episodes])), 4) if episodes else "",
+        # Ghost-time shaping per training episode, and the lead over the reference ghost where they ended
+        # (s; a finished lap: the ghost's lap time - this one, so negative = slower)
+        "ghost_reward_mean": round(float(np.mean([r.ghost_reward for r in episodes])), 4) if episodes else "",
+        "ghost_lead_s": round(float(np.mean(leads)), 3) if leads else "",
         "eval_runs": len(evals),
         "eval_return": round(float(np.mean([r.total_reward for r in evals])), 4) if evals else "",
         "eval_finished": sum(r.finished for r in evals) if evals else "",
@@ -431,9 +534,25 @@ def _progress_line(
     bonuses = sum(r.landing_bonus for r in [*episodes, *evals])
     if bonuses:
         parts.append(f"landing bonus {bonuses}")
+    airs = final_air_seconds(episodes)
+    if airs:
+        parts.append(f"final flight {np.mean(airs):.2f} s (max {max(airs):.2f})")
     slips = _zone_slips(episodes)
     if slips:
         parts.append(f"slide {np.mean([r.slide_reward for r in episodes]):.2f} (slip {np.mean(slips):.1f} deg)")
+    if any(r.drift_reward for r in episodes):
+        parts.append(f"drift {np.mean([r.drift_reward for r in episodes]):.2f}")
+    ratios = speedslide_ratios(episodes)
+    if ratios:
+        parts.append(f"speedslide {np.mean([r.speedslide_reward for r in episodes]):.2f} "
+                     f"(slip/perfect {np.mean(ratios):.2f})")
+    leads = ghost_leads(episodes)
+    if leads:
+        parts.append(f"ghost {np.mean([r.ghost_reward for r in episodes]):.2f} (lead {np.mean(leads):+.2f} s)")
+    if any(r.wall_hits_m for r in episodes):
+        hits = np.mean([len(r.wall_hits_m) for r in episodes])
+        penalty = np.mean([r.wall_penalty for r in episodes])
+        parts.append(f"walls {hits:.2f} hits" + (f" (penalty {penalty:.2f})" if penalty else ""))
     if evals:
         laps = [r.finish_time_ms for r in evals if r.finished]
         lap = f", {min(laps) / 1000:.2f} s" if laps else f", {evals[0].summary()}"
